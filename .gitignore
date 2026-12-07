@@ -1,0 +1,16 @@
+# Compiled binary
+/phantom
+*.exe
+*.out
+*.test
+
+# Local workspace notes
+conversation-id
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
