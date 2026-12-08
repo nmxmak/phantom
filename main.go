@@ -259,6 +259,17 @@ func (a *appController) handleKey(ev term.KeyEvent) (bool, bool) {
 				cc.SkipNext()
 				return false, true
 			}
+			// In standalone modes (01-07), N cycles directly to the next standalone profile
+			standaloneCount := 0
+			for _, m := range a.allModes {
+				if _, isCycle := m.(modes.CycleController); !isCycle {
+					standaloneCount++
+				}
+			}
+			if standaloneCount > 0 {
+				a.launchMode((a.activeIdx + 1) % standaloneCount)
+				return false, true
+			}
 		case '[':
 			if a.paceIdx > 0 {
 				a.paceIdx--
@@ -411,7 +422,14 @@ func renderRunning(
 	// Top 1-row sleek status bar
 	c.FillRect(ui.Rect{X: 0, Y: 0, W: c.W, H: 1}, ' ', ui.Style{Fg: th.Text, Bg: th.SurfaceHi})
 	c.DrawText(1, 0, 12, "◆ PHANTOM", ui.Style{Fg: th.Accent, Bg: th.SurfaceHi, Bold: true})
-	c.DrawText(12, 0, 22, fmt.Sprintf("│ %s %s", meta.Index, meta.Code), ui.Style{Fg: th.Text, Bg: th.SurfaceHi, Bold: true})
+	topLabel := fmt.Sprintf("│ %s %s", meta.Index, meta.Code)
+	if cc, ok := mode.(modes.CycleController); ok {
+		if inner := cc.ActiveMode(); inner != nil && inner != mode {
+			im := inner.Meta()
+			topLabel = fmt.Sprintf("│ %s›%s %s", meta.Index, im.Index, im.Code)
+		}
+	}
+	c.DrawText(12, 0, 24, topLabel, ui.Style{Fg: th.Text, Bg: th.SurfaceHi, Bold: true})
 
 	stateDot := "● LIVE"
 	stateCol := th.Good
@@ -422,8 +440,8 @@ func renderRunning(
 		stateDot = "● LIVE·HOST"
 		stateCol = th.Accent
 	}
-	if c.W > 56 {
-		c.DrawText(35, 0, 13, stateDot, ui.Style{Fg: stateCol, Bg: th.SurfaceHi, Bold: true})
+	if c.W > 58 {
+		c.DrawText(37, 0, 13, stateDot, ui.Style{Fg: stateCol, Bg: th.SurfaceHi, Bold: true})
 	}
 
 	secs := int(uptime.Seconds())
@@ -461,10 +479,7 @@ func renderRunning(
 	switch footer {
 	case footerHints:
 		c.FillRect(ui.Rect{X: 0, Y: fy, W: c.W, H: 1}, ' ', ui.Style{Fg: th.Muted, Bg: th.Bg})
-		hint := "ESC back · TAB pane · ↑/↓ row · ENTER inspect · L live · H bar · T theme · SPACE pause"
-		if _, ok := mode.(modes.CycleController); ok {
-			hint = "ESC back · N next · TAB/ENTER inspect · L live · H bar · T theme · SPACE pause"
-		}
+		hint := "ESC back · N next · TAB pane · ↑/↓ row · ENTER inspect · L live · H bar · T theme"
 		c.DrawText(1, fy, c.W-16, ui.Truncate(hint, c.W-16), ui.Style{Fg: th.Muted, Bg: th.Bg})
 		c.DrawTextRight(c.W-1, fy, meta.Domain, ui.Style{Fg: th.Muted, Bg: th.Bg})
 

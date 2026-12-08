@@ -133,7 +133,7 @@ Example `config.json`:
 | `T` | Cycle color theme live (`Obsidian Cyan` → `Matrix Phosphor` → `Frost Mono` → `Carbon Amber`) |
 | `Space` | Pause / resume simulation (and rotation timer) |
 | `[` / `]` | Adjust simulation pace (`CALM` / `NORMAL` / `CRUNCH`) |
-| `N` | Skip to the next workspace immediately (in `08` and `09` rotation modes) |
+| `N` | Switch to the next profile (`01`–`07` direct cycle, or skip early inside `08` / `09` rotation modes) |
 | `Ctrl+C` | Exit cleanly and restore terminal state |
 
 ---

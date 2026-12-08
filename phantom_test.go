@@ -364,3 +364,21 @@ func TestIncidentAutoHealLifecycle(t *testing.T) {
 		t.Fatalf("incomplete auto-heal cycle: mitigate=%v recover=%v idle=%v", seenMitigate, seenRecover, seenIdle)
 	}
 }
+
+func TestStandaloneNextKeyCycle(t *testing.T) {
+	rng := rand.New(rand.NewSource(55))
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	app := newAppController(config.Default(), cfgPath, rng)
+
+	app.launchMode(0)
+	for step := 1; step <= 7; step++ {
+		app.handleKey(term.KeyEvent{Type: term.KeyRune, Rune: 'n'})
+		want := step % 7
+		if app.activeIdx != want {
+			t.Fatalf("after %d N presses: got activeIdx=%d, want %d", step, app.activeIdx, want)
+		}
+		if app.state != stateRunning {
+			t.Fatalf("expected stateRunning after N, got %v", app.state)
+		}
+	}
+}
