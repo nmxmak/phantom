@@ -54,7 +54,7 @@ func StartInputReader(r io.Reader) <-chan KeyEvent {
 
 	go func() {
 		defer close(evCh)
-		const escTimeout = 25 * time.Millisecond
+		const escTimeout = 15 * time.Millisecond
 
 		nextByteTimeout := func(d time.Duration) (byte, bool) {
 			timer := time.NewTimer(d)
@@ -67,9 +67,9 @@ func StartInputReader(r io.Reader) <-chan KeyEvent {
 			}
 		}
 
-		for b := range rawCh {
-			switch b {
-			case 0x03: // Ctrl+C
+		emitByte := func(ch byte) {
+			switch ch {
+			case 0x03:
 				evCh <- KeyEvent{Type: KeyCtrlC}
 			case '\r', '\n':
 				evCh <- KeyEvent{Type: KeyEnter}
@@ -79,45 +79,59 @@ func StartInputReader(r io.Reader) <-chan KeyEvent {
 				evCh <- KeyEvent{Type: KeyTab}
 			case 0x7f, 0x08:
 				evCh <- KeyEvent{Type: KeyBackspace}
-			case 0x1b: // ESC or escape sequence
-				b2, ok := nextByteTimeout(escTimeout)
-				if !ok {
+			default:
+				if ch >= 0x20 && ch <= 0x7e {
+					evCh <- KeyEvent{Type: KeyRune, Rune: rune(ch)}
+				}
+			}
+		}
+
+		for b := range rawCh {
+			if b != 0x1b {
+				emitByte(b)
+				continue
+			}
+
+			// ESC or escape sequence
+			b2, ok := nextByteTimeout(escTimeout)
+			if !ok {
+				evCh <- KeyEvent{Type: KeyEsc}
+				continue
+			}
+			if b2 == '[' || b2 == 'O' {
+				b3, ok3 := nextByteTimeout(escTimeout)
+				if !ok3 {
 					evCh <- KeyEvent{Type: KeyEsc}
 					continue
 				}
-				if b2 == '[' || b2 == 'O' {
-					b3, ok3 := nextByteTimeout(escTimeout)
-					if !ok3 {
-						evCh <- KeyEvent{Type: KeyEsc}
-						continue
-					}
-					switch b3 {
-					case 'A':
-						evCh <- KeyEvent{Type: KeyUp}
-					case 'B':
-						evCh <- KeyEvent{Type: KeyDown}
-					case 'C':
-						evCh <- KeyEvent{Type: KeyRight}
-					case 'D':
-						evCh <- KeyEvent{Type: KeyLeft}
-					default:
-						// Drain remaining bytes of extended CSI sequences (e.g., Home/End/PgUp)
-						if b3 >= '0' && b3 <= '9' {
-							for i := 0; i < 6; i++ {
-								tail, okT := nextByteTimeout(5 * time.Millisecond)
-								if !okT || (tail >= 0x40 && tail <= 0x7e) {
-									break
-								}
+				switch b3 {
+				case 'A':
+					evCh <- KeyEvent{Type: KeyUp}
+				case 'B':
+					evCh <- KeyEvent{Type: KeyDown}
+				case 'C':
+					evCh <- KeyEvent{Type: KeyRight}
+				case 'D':
+					evCh <- KeyEvent{Type: KeyLeft}
+				default:
+					// Drain remaining bytes of extended CSI sequences (e.g., Home/End/PgUp)
+					if b3 >= '0' && b3 <= '9' {
+						for i := 0; i < 6; i++ {
+							tail, okT := nextByteTimeout(5 * time.Millisecond)
+							if !okT || (tail >= 0x40 && tail <= 0x7e) {
+								break
 							}
 						}
 					}
-				} else if b2 == 0x1b {
-					evCh <- KeyEvent{Type: KeyEsc}
 				}
-			default:
-				if b >= 0x20 && b <= 0x7e {
-					evCh <- KeyEvent{Type: KeyRune, Rune: rune(b)}
-				}
+			} else if b2 == 0x1b {
+				// Double-tap ESC: emit both so modal close + menu return works immediately
+				evCh <- KeyEvent{Type: KeyEsc}
+				evCh <- KeyEvent{Type: KeyEsc}
+			} else {
+				// Lone ESC immediately followed by a regular key: don't swallow either
+				evCh <- KeyEvent{Type: KeyEsc}
+				emitByte(b2)
 			}
 		}
 	}()

@@ -134,6 +134,7 @@ Example `config.json`:
 | `Space` | Pause / resume simulation (and rotation timer) |
 | `[` / `]` | Adjust simulation pace (`CALM` / `NORMAL` / `CRUNCH`) |
 | `N` | Switch to the next profile (`01`–`07` direct cycle, or skip early inside `08` / `09` rotation modes) |
+| `1` – `9` | Jump directly to profile `01` through `09` without returning to the Main Menu |
 | `Ctrl+C` | Exit cleanly and restore terminal state |
 
 ---

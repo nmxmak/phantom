@@ -280,6 +280,9 @@ func (a *appController) handleKey(ev term.KeyEvent) (bool, bool) {
 				a.paceIdx++
 				a.persistConfig()
 			}
+		case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			a.launchMode(int(ev.Rune - '1'))
+			return false, false
 		}
 	}
 	return false, false
@@ -326,9 +329,9 @@ func main() {
 	app := newAppController(cfg, cfgPath, rng)
 
 	cleanup := func() {
-		app.persistConfig()
 		term.ExitAltScreen(os.Stdout)
 		_ = rawState.Restore()
+		app.persistConfig()
 	}
 	defer cleanup()
 	defer func() {
@@ -369,7 +372,40 @@ func main() {
 
 	renderFrame()
 
+	handleEvent := func(ev term.KeyEvent) bool {
+		quit, _ := app.handleKey(ev)
+		return quit
+	}
+
 	for {
+		// Always prioritize pending keyboard events ahead of animation ticks
+		select {
+		case <-sigTerm:
+			return
+		case ev, ok := <-keys:
+			if !ok {
+				return
+			}
+			if handleEvent(ev) {
+				return
+			}
+			// Drain any burst keys before flushing a single crisp frame
+		drainLoop:
+			for {
+				select {
+				case ev2, ok2 := <-keys:
+					if !ok2 || handleEvent(ev2) {
+						return
+					}
+				default:
+					break drainLoop
+				}
+			}
+			renderFrame()
+			continue
+		default:
+		}
+
 		select {
 		case <-sigTerm:
 			return
@@ -383,12 +419,8 @@ func main() {
 			if !ok {
 				return
 			}
-			quit, inv := app.handleKey(ev)
-			if quit {
+			if handleEvent(ev) {
 				return
-			}
-			if inv {
-				canvas.Invalidate()
 			}
 			renderFrame()
 

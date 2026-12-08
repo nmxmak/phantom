@@ -63,6 +63,14 @@ func TestInputReaderEscVsArrows(t *testing.T) {
 	if ev3.Type != term.KeyEnter {
 		t.Fatalf("expected KeyEnter, got %+v", ev3)
 	}
+
+	// 4. Double-tap ESC must emit two KeyEsc events
+	_, _ = pw.Write([]byte{0x1b, 0x1b})
+	e1 := <-evCh
+	e2 := <-evCh
+	if e1.Type != term.KeyEsc || e2.Type != term.KeyEsc {
+		t.Fatalf("expected two KeyEsc events on double-ESC, got %+v, %+v", e1, e2)
+	}
 	_ = pw.Close()
 }
 
