@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 
+	"phantom/internal/sysinfo"
 	"phantom/internal/theme"
 	"phantom/internal/ui"
 )
@@ -45,18 +47,24 @@ type meshService struct {
 
 // ClusterMode simulates a distributed compute / ML-ops / Kubernetes eBPF telemetry console.
 type ClusterMode struct {
-	rng       *rand.Rand
-	elapsed   float64
-	logTimer  float64
-	waveTimer float64
-	compute   []float64
-	fabric    []float64
-	nodes     []clusterNode
-	workloads []clusterWorkload
-	services  []meshService
-	logs      []clusterLog
-	raftTerm  int
-	raftIdx   int64
+	rng         *rand.Rand
+	elapsed     float64
+	logTimer    float64
+	waveTimer   float64
+	compute     []float64
+	fabric      []float64
+	nodes       []clusterNode
+	workloads   []clusterWorkload
+	services    []meshService
+	logs        []clusterLog
+	raftTerm    int
+	raftIdx     int64
+	focusPane   int
+	selectedRow int
+	inspector   bool
+	incident    IncidentCycle
+	liveSnap    sysinfo.Snapshot
+	liveEnabled bool
 }
 
 func NewClusterMode() *ClusterMode {
@@ -70,6 +78,7 @@ func (m *ClusterMode) Meta() Meta {
 		Title:    "Cluster & Neural Telemetry",
 		Subtitle: "Kubernetes workload scheduler, GPU node matrix & eBPF trace",
 		Domain:   "INFRA / ML-OPS",
+		TmuxWin:  "k9s",
 		Streams: []string{
 			"Compact cluster KPI ribbon with inline compute & NVLink sparklines",
 			"Live Kubernetes / tensor workload scheduler table (k9s-style)",
@@ -95,6 +104,10 @@ func (m *ClusterMode) Init(rng *rand.Rand) {
 	m.waveTimer = 0
 	m.raftTerm = 418
 	m.raftIdx = 9284102
+	m.focusPane = 1
+	m.selectedRow = 0
+	m.inspector = false
+	m.incident.Init(rng)
 
 	m.compute = make([]float64, 0, 48)
 	m.fabric = make([]float64, 0, 48)
@@ -166,6 +179,45 @@ func (m *ClusterMode) Init(rng *rand.Rand) {
 	}
 }
 
+func (m *ClusterMode) SetLiveTelemetry(snap sysinfo.Snapshot, enabled bool) {
+	m.liveSnap = snap
+	m.liveEnabled = enabled
+}
+
+func (m *ClusterMode) CycleFocus() {
+	m.focusPane = (m.focusPane + 1) % 5
+}
+
+func (m *ClusterMode) MoveSelection(delta int) {
+	m.selectedRow = wrapIndex(m.selectedRow, delta, len(m.workloads))
+}
+
+func (m *ClusterMode) ToggleInspector() bool {
+	m.inspector = !m.inspector
+	return m.inspector
+}
+
+func (m *ClusterMode) InspectorOpen() bool {
+	return m.inspector
+}
+
+func (m *ClusterMode) CloseInspector() {
+	m.inspector = false
+}
+
+func (m *ClusterMode) pushCustomLog(sub, lvl, msg string) {
+	m.raftIdx += int64(2 + m.rng.Intn(14))
+	m.logs = append(m.logs, clusterLog{
+		TS:    TimestampNow(),
+		Sub:   sub,
+		Level: lvl,
+		Msg:   msg,
+	})
+	if len(m.logs) > 40 {
+		m.logs = m.logs[len(m.logs)-40:]
+	}
+}
+
 func (m *ClusterMode) pushLog() {
 	rng := m.rng
 	node := m.nodes[rng.Intn(len(m.nodes))].Name
@@ -182,19 +234,10 @@ func (m *ClusterMode) pushLog() {
 		{"ebpf_xdp ", "INFO", fmt.Sprintf("zero-copy rx_queue=%d pps=%dk drops=0", rng.Intn(16), 180+rng.Intn(240))},
 	}
 	pick := templates[rng.Intn(len(templates))]
-	if pick.lvl == "WARN" && rng.Float64() < 0.75 {
+	if pick.lvl == "WARN" && rng.Float64() < 0.78 {
 		pick = templates[rng.Intn(6)]
 	}
-	m.raftIdx += int64(3 + rng.Intn(28))
-	m.logs = append(m.logs, clusterLog{
-		TS:    TimestampNow(),
-		Sub:   pick.sub,
-		Level: pick.lvl,
-		Msg:   pick.msg,
-	})
-	if len(m.logs) > 40 {
-		m.logs = m.logs[len(m.logs)-40:]
-	}
+	m.pushCustomLog(pick.sub, pick.lvl, pick.msg)
 }
 
 func (m *ClusterMode) Update(dt float64, pace float64) {
@@ -202,10 +245,48 @@ func (m *ClusterMode) Update(dt float64, pace float64) {
 	m.waveTimer += dt * pace
 	m.logTimer += dt * pace
 
+	// Organic thermal drift -> pod drain -> cool recovery (every 2-4m)
+	phase, entered := m.incident.Step(dt, m.rng, 6)
+	tIdx := m.incident.TargetIdx
+	if tIdx < 0 || tIdx >= len(m.nodes) {
+		tIdx = 0
+	}
+	peerIdx := (tIdx + 1) % 6
+	if entered {
+		switch phase {
+		case IncidentDetect:
+			m.nodes[tIdx].Status = "WARM"
+			m.nodes[tIdx].Temp = 81.4
+			m.pushCustomLog("thermal  ", "WARN", fmt.Sprintf("%s junction=81.4C (WARM) · marking soft cordon", m.nodes[tIdx].Name))
+		case IncidentMitigate:
+			m.nodes[tIdx].Status = "DRAN"
+			for i := range m.workloads {
+				if m.workloads[i].Node == m.nodes[tIdx].Name {
+					m.workloads[i].Node = m.nodes[peerIdx].Name
+					m.workloads[i].State = "MIGR"
+					m.pushCustomLog("sched_bpf", "WARN", fmt.Sprintf("evict %s %s -> %s (thermal balance)", strings.TrimSpace(m.workloads[i].Pod), m.nodes[tIdx].Name, m.nodes[peerIdx].Name))
+					break
+				}
+			}
+		case IncidentRecover:
+			m.nodes[tIdx].Status = "SYNC"
+			m.nodes[tIdx].Temp = 64.2
+			for i := range m.workloads {
+				if m.workloads[i].State == "MIGR" {
+					m.workloads[i].State = "RUN "
+				}
+			}
+			m.pushCustomLog("thermal  ", "INFO", fmt.Sprintf("%s cooled to 64.2C · uncordoned status=SYNC", m.nodes[tIdx].Name))
+		}
+	}
+
 	if m.waveTimer >= 0.22 {
 		m.waveTimer = 0
 		cVal := Clamp(SmoothNoise(m.elapsed, 0.3, 68, 16, m.rng, 3.0), 15, 98)
 		fVal := Clamp(SmoothNoise(m.elapsed, 1.8, 52, 18, m.rng, 2.8), 12, 95)
+		if m.liveEnabled && m.liveSnap.Available {
+			cVal = Clamp(cVal*0.35+m.liveSnap.CPUPct*0.65, 2, 99)
+		}
 		m.compute = PushSeries(m.compute, cVal, 48)
 		m.fabric = PushSeries(m.fabric, fVal, 48)
 
@@ -217,11 +298,19 @@ func (m *ClusterMode) Update(dt float64, pace float64) {
 			}
 			n.CPU = n.CPU*0.72 + targetCPU*0.28
 			n.VRAM = Clamp(n.VRAM+(m.rng.Float64()-0.5)*1.2, 18, 96)
-			n.Temp = 48 + n.VRAM*0.30 + math.Sin(m.elapsed*0.4+float64(i))*1.2
-			if n.Temp > 78.5 {
+			if i == tIdx && phase == IncidentDetect {
+				n.Temp = Clamp(n.Temp+0.15, 79.2, 83.4)
 				n.Status = "WARM"
+			} else if i == tIdx && phase == IncidentMitigate {
+				n.Temp = Clamp(n.Temp-0.35, 68.0, 82.0)
+				n.Status = "DRAN"
 			} else {
-				n.Status = "SYNC"
+				n.Temp = 48 + n.VRAM*0.30 + math.Sin(m.elapsed*0.4+float64(i))*1.2
+				if n.Temp > 78.5 {
+					n.Status = "WARM"
+				} else {
+					n.Status = "SYNC"
+				}
 			}
 		}
 
@@ -229,7 +318,7 @@ func (m *ClusterMode) Update(dt float64, pace float64) {
 			w := &m.workloads[i]
 			w.CPU = Clamp(w.CPU+(m.rng.Float64()-0.5)*4.2, 3.5, 96.0)
 			w.VRAMGiB = Clamp(w.VRAMGiB+(m.rng.Float64()-0.5)*0.6, 1.2, 78.0)
-			if m.rng.Float64() < 0.04 {
+			if w.State != "MIGR" && m.rng.Float64() < 0.04 {
 				if w.State == "RUN " {
 					w.State = "SYNC"
 				} else {
@@ -257,15 +346,18 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 		return
 	}
 
-	// 1. Compact 4-row Cluster KPI & Sparkline Ribbon (no giant wave!)
+	// 1. Compact 4-row Cluster KPI & Sparkline Ribbon
 	sumH := 4
 	curC := m.compute[len(m.compute)-1]
 	curF := m.fabric[len(m.fabric)-1]
+	sumBadge := fmt.Sprintf("RAFT #%d · 8/8 ONLINE", m.raftIdx)
+	if m.incident.Phase == IncidentDetect || m.incident.Phase == IncidentMitigate {
+		sumBadge = fmt.Sprintf("THERMAL REBALANCE · %s", m.nodes[m.incident.TargetIdx].Name)
+	}
 	sumBox := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y, W: area.W, H: sumH},
-		"CLUSTER SUMMARY // prod-ap-east-01", fmt.Sprintf("RAFT #%d · 8/8 ONLINE", m.raftIdx), th, true)
+		"CLUSTER SUMMARY // prod-ap-east-01", sumBadge, th, m.focusPane == 0)
 	if sumBox.H >= 2 && sumBox.W >= 40 {
 		half := sumBox.W / 2
-		// Row 0: Compute bar + sparkline | NVLink bar + sparkline
 		c.DrawText(sumBox.X+1, sumBox.Y, 8, "COMPUTE", ui.Style{Fg: th.TextDim, Bg: th.Surface})
 		barW := half - 36
 		if barW < 8 {
@@ -285,10 +377,12 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			ui.DrawSparkline(c, sumBox.X+sumBox.W-13, sumBox.Y, 12, m.fabric, 0, 100, th.Accent2, th.Surface)
 		}
 
-		// Row 1: Dense operational metrics line
-		c.DrawText(sumBox.X+1, sumBox.Y+1, sumBox.W-2,
-			fmt.Sprintf("MEM 1.84/2.00 TiB   PODS 124/128   SCHED eBPF-FIFO   AVG %.1f%%   PEAK %.1f%%   QUORUM 5/5", Mean(m.compute), Peak(m.compute)),
-			ui.Style{Fg: th.TextDim, Bg: th.Surface})
+		kpiLine := fmt.Sprintf("MEM 1.84/2.00 TiB   PODS 124/128   SCHED eBPF-FIFO   AVG %.1f%%   PEAK %.1f%%   QUORUM 5/5", Mean(m.compute), Peak(m.compute))
+		if m.liveEnabled && m.liveSnap.Available {
+			kpiLine = fmt.Sprintf("HOST MEM %4.1f/%4.1f GiB (%2.0f%%)   LOAD %.2f/%.2f   PODS 124/128   AVG %.1f%%   QUORUM 5/5",
+				m.liveSnap.MemUsedGiB, m.liveSnap.MemTotGiB, m.liveSnap.MemPct, m.liveSnap.Load1, m.liveSnap.Load5, Mean(m.compute))
+		}
+		c.DrawText(sumBox.X+1, sumBox.Y+1, sumBox.W-2, ui.Truncate(kpiLine, sumBox.W-2), ui.Style{Fg: th.TextDim, Bg: th.Surface})
 	}
 
 	remH := area.H - sumH
@@ -303,9 +397,9 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 	}
 	rightW := area.W - leftW - 1
 
-	// 2. Upper-left: Active Kubernetes / Tensor Workload Table (replaces giant wave!)
+	// 2. Upper-left: Active Kubernetes / Tensor Workload Table (selectable)
 	ul := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y + sumH, W: leftW, H: midH},
-		"ACTIVE WORKLOADS // K8S SCHEDULER", fmt.Sprintf("%d PODS", len(m.workloads)), th, false)
+		"ACTIVE WORKLOADS // K8S SCHEDULER", fmt.Sprintf("%d PODS", len(m.workloads)), th, m.focusPane == 1)
 	if ul.H >= 3 && ul.W >= 32 {
 		c.DrawText(ul.X+1, ul.Y, ul.W-10, "WORKLOAD         NODE       CPU%    VRAM     THR", ui.Style{Fg: th.Muted, Bg: th.Surface})
 		c.DrawTextRight(ul.X+ul.W-1, ul.Y, "STATE", ui.Style{Fg: th.Muted, Bg: th.Surface})
@@ -316,28 +410,37 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			if ry >= ul.Y+ul.H {
 				break
 			}
+			sel := i == m.selectedRow
+			rowBg := th.Surface
+			if sel {
+				rowBg = th.SurfaceHi
+				c.FillRect(ui.Rect{X: ul.X, Y: ry, W: ul.W, H: 1}, ' ', ui.Style{Fg: th.Text, Bg: rowBg})
+				c.SetCell(ul.X, ry, '▍', ui.Style{Fg: th.Accent, Bg: rowBg})
+			}
 			stCol := th.Good
 			if w.State == "SYNC" {
 				stCol = th.Accent
+			} else if w.State == "MIGR" {
+				stCol = th.Warn
 			}
-			c.DrawText(ul.X+1, ry, 16, ui.PadRight(w.Pod, 16), ui.Style{Fg: th.Text, Bg: th.Surface})
-			c.DrawText(ul.X+18, ry, 9, w.Node, ui.Style{Fg: th.TextDim, Bg: th.Surface})
+			c.DrawText(ul.X+1, ry, 16, ui.PadRight(w.Pod, 16), ui.Style{Fg: th.Text, Bg: rowBg, Bold: sel})
+			c.DrawText(ul.X+18, ry, 9, w.Node, ui.Style{Fg: th.TextDim, Bg: rowBg})
 			cpuCol := th.Text
 			if w.CPU > 80 {
 				cpuCol = th.Accent
 			}
-			c.DrawText(ul.X+28, ry, 6, fmt.Sprintf("%5.1f", w.CPU), ui.Style{Fg: cpuCol, Bg: th.Surface})
-			c.DrawText(ul.X+36, ry, 8, fmt.Sprintf("%5.1fG", w.VRAMGiB), ui.Style{Fg: th.Accent2, Bg: th.Surface})
+			c.DrawText(ul.X+28, ry, 6, fmt.Sprintf("%5.1f", w.CPU), ui.Style{Fg: cpuCol, Bg: rowBg})
+			c.DrawText(ul.X+36, ry, 8, fmt.Sprintf("%5.1fG", w.VRAMGiB), ui.Style{Fg: th.Accent2, Bg: rowBg})
 			if ul.W > 52 {
-				c.DrawText(ul.X+46, ry, 4, fmt.Sprintf("%3d", w.Threads), ui.Style{Fg: th.TextDim, Bg: th.Surface})
+				c.DrawText(ul.X+46, ry, 4, fmt.Sprintf("%3d", w.Threads), ui.Style{Fg: th.TextDim, Bg: rowBg})
 			}
-			c.DrawTextRight(ul.X+ul.W-1, ry, w.State, ui.Style{Fg: stCol, Bg: th.Surface, Bold: w.State == "SYNC"})
+			c.DrawTextRight(ul.X+ul.W-1, ry, w.State, ui.Style{Fg: stCol, Bg: rowBg, Bold: w.State != "RUN "})
 		}
 	}
 
 	// 3. Upper-right: Node Matrix
 	ur := ui.DrawBox(c, ui.Rect{X: area.X + leftW + 1, Y: area.Y + sumH, W: rightW, H: midH},
-		"NODE MATRIX", "8 ACTIVE", th, false)
+		"NODE MATRIX", "8 ACTIVE", th, m.focusPane == 2)
 	if ur.H >= 3 && ur.W >= 20 {
 		c.DrawText(ur.X+1, ur.Y, ur.W-12, "NODE       CPU        VRAM", ui.Style{Fg: th.Muted, Bg: th.Surface})
 		c.DrawTextRight(ur.X+ur.W-1, ur.Y, "TEMP   ST", ui.Style{Fg: th.Muted, Bg: th.Surface})
@@ -353,7 +456,7 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 				break
 			}
 			dotCol := th.Good
-			if n.Status == "WARM" {
+			if n.Status == "WARM" || n.Status == "DRAN" {
 				dotCol = th.Warn
 			}
 			c.SetCell(ur.X+1, ry, '●', ui.Style{Fg: dotCol, Bg: th.Surface})
@@ -369,16 +472,16 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			}
 
 			tempCol := th.TextDim
-			if n.Temp > 77 {
+			if n.Temp > 77 || n.Status == "DRAN" {
 				tempCol = th.Warn
 			}
-			c.DrawTextRight(ur.X+ur.W-1, ry, fmt.Sprintf("%4.1fC %s", n.Temp, n.Status), ui.Style{Fg: tempCol, Bg: th.Surface})
+			c.DrawTextRight(ur.X+ur.W-1, ry, fmt.Sprintf("%4.1fC %s", n.Temp, n.Status), ui.Style{Fg: tempCol, Bg: th.Surface, Bold: n.Status == "DRAN"})
 		}
 	}
 
 	// 4. Lower-left: eBPF & Scheduler Log Stream
 	ll := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y + sumH + midH, W: leftW, H: botH},
-		"KERNEL // eBPF SCHEDULER STREAM", "LIVE TRACE", th, false)
+		"KERNEL // eBPF SCHEDULER STREAM", "LIVE TRACE", th, m.focusPane == 3)
 	if ll.H >= 2 && ll.W >= 20 {
 		start := len(m.logs) - ll.H
 		if start < 0 {
@@ -402,7 +505,7 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 
 	// 5. Lower-right: Service Mesh RPC Latency
 	lr := ui.DrawBox(c, ui.Rect{X: area.X + leftW + 1, Y: area.Y + sumH + midH, W: rightW, H: botH},
-		"SERVICE MESH // RPC", fmt.Sprintf("TERM %d", m.raftTerm), th, false)
+		"SERVICE MESH // RPC", fmt.Sprintf("TERM %d", m.raftTerm), th, m.focusPane == 4)
 	if lr.H >= 3 && lr.W >= 20 {
 		c.DrawText(lr.X+1, lr.Y, lr.W-10, "SERVICE             RPS      P99", ui.Style{Fg: th.Muted, Bg: th.Surface})
 		c.DrawTextRight(lr.X+lr.W-1, lr.Y, "SHARDS", ui.Style{Fg: th.Muted, Bg: th.Surface})
@@ -422,4 +525,31 @@ func (m *ClusterMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			c.DrawTextRight(lr.X+lr.W-1, ry, s.Shards, ui.Style{Fg: th.TextDim, Bg: th.Surface})
 		}
 	}
+
+	if m.inspector && len(m.workloads) > 0 {
+		m.renderInspector(c, area, th)
+	}
+}
+
+func (m *ClusterMode) renderInspector(c *ui.Canvas, area ui.Rect, th theme.Theme) {
+	w := m.workloads[m.selectedRow]
+	podName := strings.TrimSpace(w.Pod)
+	stTone := ui.ToneGood
+	if w.State == "MIGR" {
+		stTone = ui.ToneWarn
+	}
+	lines := []ui.ModalLine{
+		{Key: "apiVersion: v1 / kind: Pod", Tone: ui.ToneSection},
+		{Key: "metadata.name", Value: podName, Tone: ui.ToneAccent},
+		{Key: "namespace", Value: "prod-ml-inference · qos=Guaranteed"},
+		{Key: "spec.nodeName", Value: fmt.Sprintf("%s · numa_node=0 · cgroup=v2", w.Node), Tone: ui.ToneAccent2},
+		{Key: "image", Value: fmt.Sprintf("registry.internal/core/%s:v3.14.2-cuda12.6", podName), Tone: ui.ToneDim},
+		{Key: "resources.use", Value: fmt.Sprintf("cpu=%.1f%% · vram=%.1f GiB · threads=%d", w.CPU, w.VRAMGiB, w.Threads)},
+		{Key: "status.phase", Value: fmt.Sprintf("%s · restarts=0 · age=%dm%02ds", strings.TrimSpace(w.State), w.AgeSec/60, w.AgeSec%60), Tone: stTone},
+		{Key: "EBPF & MESH ATTACHMENTS", Tone: ui.ToneSection},
+		{Key: "cilium_bpf", Value: fmt.Sprintf("prog_id=%d · xdp_mode=native · mtls=SPIFFE-VALID", 1840+m.selectedRow*7), Tone: ui.ToneGood},
+		{Key: "raft_commit", Value: fmt.Sprintf("term=%d idx=%d · readiness=200 OK (0.4ms)", m.raftTerm, m.raftIdx), Tone: ui.ToneDim},
+	}
+	ui.DrawModal(c, area, "INSPECTOR // POD YAML", podName,
+		fmt.Sprintf("kubectl describe pod/%s -n prod-ml-inference", podName), lines, th)
 }

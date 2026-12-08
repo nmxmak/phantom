@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"strings"
 
+	"phantom/internal/sysinfo"
 	"phantom/internal/theme"
 	"phantom/internal/ui"
 )
@@ -42,19 +43,26 @@ type xdpEvent struct {
 
 // NetflowMode simulates a deep packet inspection, TLS/QUIC telemetry & eBPF XDP console.
 type NetflowMode struct {
-	rng        *rand.Rand
-	elapsed    float64
-	tickTimer  float64
-	hexTimer   float64
-	eventTimer float64
-	ingress    []float64
-	egress     []float64
-	flows      []netFlow
-	peers      []bgpPeer
-	hexRows    []hexRow
-	hexOffset  int
-	events     []xdpEvent
-	packets    int64
+	rng         *rand.Rand
+	elapsed     float64
+	tickTimer   float64
+	hexTimer    float64
+	eventTimer  float64
+	ingress     []float64
+	egress      []float64
+	flows       []netFlow
+	peers       []bgpPeer
+	hexRows     []hexRow
+	hexOffset   int
+	events      []xdpEvent
+	packets     int64
+	dropPct     float64
+	focusPane   int
+	selectedRow int
+	inspector   bool
+	incident    IncidentCycle
+	liveSnap    sysinfo.Snapshot
+	liveEnabled bool
 }
 
 func NewNetflowMode() *NetflowMode {
@@ -68,6 +76,7 @@ func (m *NetflowMode) Meta() Meta {
 		Title:    "Netflow & Packet Inspector",
 		Subtitle: "TLS 1.3 / QUIC flow table, BGP peers & live hex payload",
 		Domain:   "NET / XDP",
+		TmuxWin:  "ebpf",
 		Streams: []string{
 			"Real-time TLS 1.3 / QUIC / gRPC / BGP connection flow matrix",
 			"BGP / ASN peer routing table with RPKI & compact RX/TX sparklines",
@@ -91,6 +100,11 @@ func (m *NetflowMode) Init(rng *rand.Rand) {
 	m.hexTimer = 0
 	m.eventTimer = 0
 	m.packets = 48129040
+	m.dropPct = 0.00
+	m.focusPane = 0
+	m.selectedRow = 0
+	m.inspector = false
+	m.incident.Init(rng)
 
 	m.ingress = make([]float64, 0, 48)
 	m.egress = make([]float64, 0, 48)
@@ -123,6 +137,32 @@ func (m *NetflowMode) Init(rng *rand.Rand) {
 	for i := 0; i < 10; i++ {
 		m.pushEvent()
 	}
+}
+
+func (m *NetflowMode) SetLiveTelemetry(snap sysinfo.Snapshot, enabled bool) {
+	m.liveSnap = snap
+	m.liveEnabled = enabled
+}
+
+func (m *NetflowMode) CycleFocus() {
+	m.focusPane = (m.focusPane + 1) % 4
+}
+
+func (m *NetflowMode) MoveSelection(delta int) {
+	m.selectedRow = wrapIndex(m.selectedRow, delta, len(m.flows))
+}
+
+func (m *NetflowMode) ToggleInspector() bool {
+	m.inspector = !m.inspector
+	return m.inspector
+}
+
+func (m *NetflowMode) InspectorOpen() bool {
+	return m.inspector
+}
+
+func (m *NetflowMode) CloseInspector() {
+	m.inspector = false
 }
 
 func (m *NetflowMode) makeFlow() netFlow {
@@ -184,10 +224,22 @@ func (m *NetflowMode) pushHexRow() {
 	}
 }
 
+func (m *NetflowMode) pushCustomEvent(rule string, score float64, msg string) {
+	m.events = append(m.events, xdpEvent{
+		TS:    TimestampNow(),
+		Rule:  rule,
+		Score: score,
+		Msg:   msg,
+	})
+	if len(m.events) > 32 {
+		m.events = m.events[len(m.events)-32:]
+	}
+}
+
 func (m *NetflowMode) pushEvent() {
 	rng := m.rng
 	score := 0.04 + rng.Float64()*0.42
-	if rng.Float64() < 0.14 {
+	if rng.Float64() < 0.12 {
 		score = 0.65 + rng.Float64()*0.26
 	}
 	rules := []struct{ rule, msg string }{
@@ -198,15 +250,7 @@ func (m *NetflowMode) pushEvent() {
 		{"ANOMALY ", fmt.Sprintf("entropy_delta=%.2f src=198.51.100.%d action=inspect", score, 10+rng.Intn(230))},
 	}
 	r := rules[rng.Intn(len(rules))]
-	m.events = append(m.events, xdpEvent{
-		TS:    TimestampNow(),
-		Rule:  r.rule,
-		Score: score,
-		Msg:   r.msg,
-	})
-	if len(m.events) > 32 {
-		m.events = m.events[len(m.events)-32:]
-	}
+	m.pushCustomEvent(r.rule, score, r.msg)
 }
 
 func (m *NetflowMode) Update(dt float64, pace float64) {
@@ -215,10 +259,38 @@ func (m *NetflowMode) Update(dt float64, pace float64) {
 	m.hexTimer += dt * pace
 	m.eventTimer += dt * pace
 
+	phase, entered := m.incident.Step(dt, m.rng, len(m.flows))
+	tIdx := m.incident.TargetIdx
+	if tIdx < 0 || tIdx >= len(m.flows) {
+		tIdx = 0
+	}
+	if entered {
+		switch phase {
+		case IncidentDetect:
+			m.flows[tIdx].State = "LIMIT "
+			m.dropPct = 0.14
+			m.pushCustomEvent("XDP_RATE", 0.84, fmt.Sprintf("burst z=3.4 src=%s engaging token-bucket clamp", m.flows[tIdx].Src))
+		case IncidentMitigate:
+			m.dropPct = 0.06
+			m.pushCustomEvent("XDP_CLMP", 0.72, fmt.Sprintf("ebpf map updated · syn_cookie=active rate_cap=50Mbps"))
+		case IncidentRecover:
+			m.flows[tIdx].State = "ESTAB"
+			m.dropPct = 0.00
+			m.pushCustomEvent("XDP_PASS", 0.12, fmt.Sprintf("baseline restored · drop=0.00%% flow=%s normal", m.flows[tIdx].Src))
+		}
+	}
+
 	if m.tickTimer >= 0.20 {
 		m.tickTimer = 0
 		inV := Clamp(SmoothNoise(m.elapsed, 0.2, 620, 190, m.rng, 32), 90, 990)
 		egV := Clamp(SmoothNoise(m.elapsed, 2.1, 410, 145, m.rng, 26), 70, 940)
+		if m.liveEnabled && m.liveSnap.Available {
+			// Blend real host NIC throughput (MB/s -> Mb/s scaled gently into display range)
+			realIn := Clamp(m.liveSnap.NetRxMBs*8.0, 20, 950)
+			realEg := Clamp(m.liveSnap.NetTxMBs*8.0, 15, 920)
+			inV = Clamp(inV*0.65+realIn*0.35, 40, 990)
+			egV = Clamp(egV*0.65+realEg*0.35, 30, 940)
+		}
 		m.ingress = PushSeries(m.ingress, inV, 48)
 		m.egress = PushSeries(m.egress, egV, 48)
 		m.packets += int64(4200 + m.rng.Intn(6800))
@@ -227,9 +299,11 @@ func (m *NetflowMode) Update(dt float64, pace float64) {
 			m.flows[i].Rate = Clamp(m.flows[i].Rate+(m.rng.Float64()-0.48)*14, 1.2, 320)
 			m.flows[i].RTT = Clamp(m.flows[i].RTT+(m.rng.Float64()-0.5)*0.4, 0.22, 24.0)
 		}
-		if m.rng.Float64() < 0.22 {
+		if m.rng.Float64() < 0.20 {
 			idx := m.rng.Intn(len(m.flows))
-			m.flows[idx] = m.makeFlow()
+			if idx != m.selectedRow && (idx != tIdx || phase == IncidentIdle) {
+				m.flows[idx] = m.makeFlow()
+			}
 		}
 		for i := range m.peers {
 			m.peers[i].RTT = Clamp(m.peers[i].RTT+(m.rng.Float64()-0.5)*0.2, 0.7, 14.0)
@@ -260,9 +334,9 @@ func (m *NetflowMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 	leftW := int(float64(area.W) * 0.58)
 	rightW := area.W - leftW - 1
 
-	// 1. Upper-left: Live Flow Table
+	// 1. Upper-left: Live Flow Table (selectable)
 	ul := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y, W: leftW, H: topH},
-		"ACTIVE FLOW TABLE // L4-L7", fmt.Sprintf("PKTS %d", m.packets), th, true)
+		"ACTIVE FLOW TABLE // L4-L7", fmt.Sprintf("PKTS %d", m.packets), th, m.focusPane == 0)
 	if ul.H >= 3 && ul.W >= 30 {
 		c.DrawText(ul.X+1, ul.Y, ul.W-15, "SOURCE                 DESTINATION            PROTO  CIPHER      RATE", ui.Style{Fg: th.Muted, Bg: th.Surface})
 		c.DrawTextRight(ul.X+ul.W-1, ul.Y, "RTT    ST", ui.Style{Fg: th.Muted, Bg: th.Surface})
@@ -272,41 +346,55 @@ func (m *NetflowMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			if ry >= ul.Y+ul.H {
 				break
 			}
-			c.DrawText(ul.X+1, ry, 21, ui.PadRight(f.Src, 21), ui.Style{Fg: th.Text, Bg: th.Surface})
-			c.DrawText(ul.X+23, ry, 21, ui.PadRight(f.Dst, 21), ui.Style{Fg: th.TextDim, Bg: th.Surface})
-			c.DrawText(ul.X+45, ry, 6, f.Proto, ui.Style{Fg: th.Accent, Bg: th.Surface})
+			sel := i == m.selectedRow
+			rowBg := th.Surface
+			if sel {
+				rowBg = th.SurfaceHi
+				c.FillRect(ui.Rect{X: ul.X, Y: ry, W: ul.W, H: 1}, ' ', ui.Style{Fg: th.Text, Bg: rowBg})
+				c.SetCell(ul.X, ry, '▍', ui.Style{Fg: th.Accent, Bg: rowBg})
+			}
+			c.DrawText(ul.X+1, ry, 21, ui.PadRight(f.Src, 21), ui.Style{Fg: th.Text, Bg: rowBg, Bold: sel})
+			c.DrawText(ul.X+23, ry, 21, ui.PadRight(f.Dst, 21), ui.Style{Fg: th.TextDim, Bg: rowBg})
+			c.DrawText(ul.X+45, ry, 6, f.Proto, ui.Style{Fg: th.Accent, Bg: rowBg})
 			if ul.W > 64 {
-				c.DrawText(ul.X+52, ry, 10, f.Cipher, ui.Style{Fg: th.Accent2, Bg: th.Surface})
+				c.DrawText(ul.X+52, ry, 10, f.Cipher, ui.Style{Fg: th.Accent2, Bg: rowBg})
 			}
 			if ul.W > 75 {
-				c.DrawText(ul.X+63, ry, 9, FormatRate(f.Rate), ui.Style{Fg: th.Text, Bg: th.Surface})
+				c.DrawText(ul.X+63, ry, 9, FormatRate(f.Rate), ui.Style{Fg: th.Text, Bg: rowBg})
 			}
 			stCol := th.Good
-			if strings.TrimSpace(f.State) == "VERIFY" {
+			trimmed := strings.TrimSpace(f.State)
+			if trimmed == "VERIFY" || trimmed == "LIMIT" {
 				stCol = th.Warn
 			}
-			c.DrawTextRight(ul.X+ul.W-1, ry, fmt.Sprintf("%4.1fms %s", f.RTT, f.State), ui.Style{Fg: stCol, Bg: th.Surface})
+			c.DrawTextRight(ul.X+ul.W-1, ry, fmt.Sprintf("%4.1fms %s", f.RTT, trimmed), ui.Style{Fg: stCol, Bg: rowBg, Bold: trimmed == "LIMIT"})
 		}
 	}
 
-	// 2. Upper-right: Routing, BGP Peers & TLS Mix (replaces big oscilloscope!)
+	// 2. Upper-right: Routing, BGP Peers & TLS Mix
 	curIn := m.ingress[len(m.ingress)-1]
 	curEg := m.egress[len(m.egress)-1]
 	ur := ui.DrawBox(c, ui.Rect{X: area.X + leftW + 1, Y: area.Y, W: rightW, H: topH},
-		"BGP PEERS & TLS TELEMETRY", "RPKI STRICT", th, false)
+		"BGP PEERS & TLS TELEMETRY", "RPKI STRICT", th, m.focusPane == 1)
 	if ur.H >= 7 && ur.W >= 24 {
-		// Compact 2-line RX / TX sparkline header
 		c.DrawText(ur.X+1, ur.Y, 17, fmt.Sprintf("RX %5.0f Mb/s", curIn), ui.Style{Fg: th.Accent, Bg: th.Surface, Bold: true})
 		ui.DrawSparkline(c, ur.X+16, ur.Y, 12, m.ingress, 0, 1000, th.Accent, th.Surface)
-		c.DrawTextRight(ur.X+ur.W-1, ur.Y, "DROP 0.00%", ui.Style{Fg: th.Good, Bg: th.Surface})
+		dropCol := th.Good
+		if m.dropPct > 0 {
+			dropCol = th.Warn
+		}
+		c.DrawTextRight(ur.X+ur.W-1, ur.Y, fmt.Sprintf("DROP %4.2f%%", m.dropPct), ui.Style{Fg: dropCol, Bg: th.Surface, Bold: m.dropPct > 0})
 
 		c.DrawText(ur.X+1, ur.Y+1, 17, fmt.Sprintf("TX %5.0f Mb/s", curEg), ui.Style{Fg: th.Accent2, Bg: th.Surface})
 		ui.DrawSparkline(c, ur.X+16, ur.Y+1, 12, m.egress, 0, 1000, th.Accent2, th.Surface)
-		c.DrawTextRight(ur.X+ur.W-1, ur.Y+1, "TLS1.3 94%", ui.Style{Fg: th.TextDim, Bg: th.Surface})
+		if m.liveEnabled && m.liveSnap.Available {
+			c.DrawTextRight(ur.X+ur.W-1, ur.Y+1, fmt.Sprintf("NIC %.1f/%.1fM", m.liveSnap.NetRxMBs, m.liveSnap.NetTxMBs), ui.Style{Fg: th.Accent, Bg: th.Surface})
+		} else {
+			c.DrawTextRight(ur.X+ur.W-1, ur.Y+1, "TLS1.3 94%", ui.Style{Fg: th.TextDim, Bg: th.Surface})
+		}
 
 		ui.DrawDivider(c, ur.X+1, ur.Y+2, ur.W-2, th, th.Surface)
 
-		// BGP / ASN peer table
 		cy := ur.Y + 3
 		c.DrawText(ur.X+1, cy, ur.W-12, "ASN     PEER        PREFIX", ui.Style{Fg: th.Muted, Bg: th.Surface})
 		c.DrawTextRight(ur.X+ur.W-1, cy, "RTT  RPKI", ui.Style{Fg: th.Muted, Bg: th.Surface})
@@ -322,7 +410,6 @@ func (m *NetflowMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			cy++
 		}
 
-		// Protocol distribution compact bars
 		py := ur.Y + ur.H - 3
 		if py > cy {
 			ui.DrawDivider(c, ur.X+1, py-1, ur.W-2, th, th.Surface)
@@ -350,7 +437,7 @@ func (m *NetflowMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 
 	// 3. Lower-left: Hex / ASCII Payload Inspector
 	ll := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y + topH, W: leftW, H: botH},
-		"FRAME PAYLOAD // HEX INSPECTOR", "ZERO-COPY TAP", th, false)
+		"FRAME PAYLOAD // HEX INSPECTOR", "ZERO-COPY TAP", th, m.focusPane == 2)
 	if ll.H >= 2 && ll.W >= 30 {
 		start := len(m.hexRows) - ll.H
 		if start < 0 {
@@ -390,7 +477,7 @@ func (m *NetflowMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 
 	// 4. Lower-right: XDP Perimeter Event Feed
 	lr := ui.DrawBox(c, ui.Rect{X: area.X + leftW + 1, Y: area.Y + topH, W: rightW, H: botH},
-		"eBPF XDP // HEURISTICS", "INLINE", th, false)
+		"eBPF XDP // HEURISTICS", "INLINE", th, m.focusPane == 3)
 	if lr.H >= 2 && lr.W >= 20 {
 		start := len(m.events) - lr.H
 		if start < 0 {
@@ -410,4 +497,30 @@ func (m *NetflowMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			c.DrawText(lr.X+20, ry, lr.W-21, ui.Truncate(ev.Msg, lr.W-21), ui.Style{Fg: th.Text, Bg: th.Surface})
 		}
 	}
+
+	if m.inspector && len(m.flows) > 0 {
+		m.renderInspector(c, area, th)
+	}
+}
+
+func (m *NetflowMode) renderInspector(c *ui.Canvas, area ui.Rect, th theme.Theme) {
+	f := m.flows[m.selectedRow]
+	stTone := ui.ToneGood
+	if strings.TrimSpace(f.State) == "LIMIT" || strings.TrimSpace(f.State) == "VERIFY" {
+		stTone = ui.ToneWarn
+	}
+	lines := []ui.ModalLine{
+		{Key: "TLS 1.3 HANDSHAKE & X.509 CERTIFICATE", Tone: ui.ToneSection},
+		{Key: "5-tuple", Value: fmt.Sprintf("%s -> %s (%s)", f.Src, f.Dst, strings.TrimSpace(f.Proto)), Tone: ui.ToneAccent},
+		{Key: "cipher_suite", Value: fmt.Sprintf("TLS_%s_SHA384 · key_exch=X25519Kyber768", strings.TrimSpace(f.Cipher)), Tone: ui.ToneAccent2},
+		{Key: "subject_cn", Value: "CN=edge-ap-east.mesh.internal · SAN=*.mesh.internal"},
+		{Key: "issuer_ca", Value: "Phantom Internal Root CA G3 · OCSP=stapled-good", Tone: ui.ToneGood},
+		{Key: "validity", Value: "NotAfter=2027-06-14T00:00:00Z · pin_sha256=VERIFIED", Tone: ui.ToneDim},
+		{Key: "XDP & FLOW TELEMETRY", Tone: ui.ToneSection},
+		{Key: "ja4_print", Value: fmt.Sprintf("t13d1516h2_8daaf6152771_%04x", (m.selectedRow+1)*0x1a3)},
+		{Key: "throughput", Value: fmt.Sprintf("%s · rtt=%.2fms · state=%s", strings.TrimSpace(FormatRate(f.Rate)), f.RTT, strings.TrimSpace(f.State)), Tone: stTone},
+		{Key: "rpki_origin", Value: "AS13335 (ROA VALID) · eBPF action=XDP_PASS", Tone: ui.ToneGood},
+	}
+	ui.DrawModal(c, area, "INSPECTOR // TLS CERTIFICATE & FLOW", strings.TrimSpace(f.Proto),
+		fmt.Sprintf("Zero-Copy Flow Tap · %s", f.Dst), lines, th)
 }

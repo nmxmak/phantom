@@ -4,8 +4,10 @@
 *.out
 *.test
 
-# Local workspace notes
+# Local workspace notes & auto-saved config
 conversation-id
+/config.json
+phantom.config.json
 
 # OS & Editor files
 .DS_Store

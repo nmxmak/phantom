@@ -6,11 +6,14 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"phantom/internal/config"
 	"phantom/internal/menu"
 	"phantom/internal/modes"
+	"phantom/internal/sysinfo"
 	"phantom/internal/term"
 	"phantom/internal/theme"
 	"phantom/internal/ui"
@@ -23,20 +26,281 @@ const (
 	stateRunning
 )
 
+type footerMode int
+
+const (
+	footerHints footerMode = iota
+	footerTmux
+	footerHidden
+)
+
+func footerModeFromString(s string) footerMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case config.FooterTmux:
+		return footerTmux
+	case config.FooterHidden:
+		return footerHidden
+	default:
+		return footerHints
+	}
+}
+
+func (f footerMode) String() string {
+	switch f {
+	case footerTmux:
+		return config.FooterTmux
+	case footerHidden:
+		return config.FooterHidden
+	default:
+		return config.FooterHints
+	}
+}
+
 type paceLevel struct {
+	ID    string
 	Label string
 	Mult  float64
 }
 
 var paceLevels = []paceLevel{
-	{Label: "CALM", Mult: 0.55},
-	{Label: "NORMAL", Mult: 1.00},
-	{Label: "CRUNCH", Mult: 1.80},
+	{ID: "calm", Label: "CALM", Mult: 0.55},
+	{ID: "normal", Label: "NORMAL", Mult: 1.00},
+	{ID: "crunch", Label: "CRUNCH", Mult: 1.80},
+}
+
+func paceIndexByID(id string) int {
+	needle := strings.ToLower(strings.TrimSpace(id))
+	for i, p := range paceLevels {
+		if p.ID == needle {
+			return i
+		}
+	}
+	return 1
+}
+
+type appController struct {
+	state       appState
+	allModes    []modes.Mode
+	mainMenu    *menu.Menu
+	activeIdx   int
+	themeIdx    int
+	paceIdx     int
+	paused      bool
+	footer      footerMode
+	liveEnabled bool
+	modeStart   time.Time
+	cfg         config.Config
+	cfgPath     string
+	sampler     *sysinfo.Sampler
+}
+
+func newAppController(cfg config.Config, cfgPath string, rng *rand.Rand) *appController {
+	cfg.Normalize()
+	all := modes.AllModesWithIntervals(float64(cfg.AutopilotSeconds), float64(cfg.ShiftMinutes)*60.0)
+	for _, m := range all {
+		m.Init(rng)
+	}
+	app := &appController{
+		state:       stateMenu,
+		allModes:    all,
+		mainMenu:    menu.New(all),
+		activeIdx:   0,
+		themeIdx:    theme.IndexByID(cfg.Theme),
+		paceIdx:     paceIndexByID(cfg.Pace),
+		paused:      false,
+		footer:      footerModeFromString(cfg.Footer),
+		liveEnabled: cfg.Live,
+		modeStart:   time.Now(),
+		cfg:         cfg,
+		cfgPath:     cfgPath,
+		sampler:     sysinfo.NewSampler(),
+	}
+	app.syncLiveTelemetry(true)
+	return app
+}
+
+func (a *appController) persistConfig() {
+	if strings.TrimSpace(a.cfgPath) == "" {
+		return
+	}
+	a.cfg.Theme = theme.All[a.themeIdx].ID
+	a.cfg.Live = a.liveEnabled
+	a.cfg.Footer = a.footer.String()
+	a.cfg.Pace = paceLevels[a.paceIdx].ID
+	_ = config.Save(a.cfgPath, a.cfg)
+}
+
+func (a *appController) syncLiveTelemetry(force bool) {
+	if a.sampler == nil {
+		return
+	}
+	snap := a.sampler.Poll(force)
+	for _, m := range a.allModes {
+		if la, ok := m.(modes.LiveAware); ok {
+			la.SetLiveTelemetry(snap, a.liveEnabled)
+		}
+	}
+}
+
+func (a *appController) launchMode(idx int) {
+	if idx < 0 || idx >= len(a.allModes) {
+		return
+	}
+	a.activeIdx = idx
+	a.mainMenu.Selected = idx
+	a.paused = false
+	a.modeStart = time.Now()
+	if cc, ok := a.allModes[idx].(modes.CycleController); ok {
+		cc.ResetCycle()
+	}
+	if im, ok := a.allModes[idx].(modes.Interactive); ok {
+		im.CloseInspector()
+	}
+	a.state = stateRunning
+}
+
+// handleKey processes one decoded KeyEvent and returns (shouldQuit, needsInvalidate).
+func (a *appController) handleKey(ev term.KeyEvent) (bool, bool) {
+	if ev.Type == term.KeyCtrlC {
+		return true, false
+	}
+
+	if a.state == stateMenu {
+		switch ev.Type {
+		case term.KeyEsc:
+			return true, false
+		case term.KeyUp:
+			a.mainMenu.Move(-1)
+		case term.KeyDown:
+			a.mainMenu.Move(1)
+		case term.KeyEnter, term.KeySpace:
+			a.launchMode(a.mainMenu.Selected)
+			return false, true
+		case term.KeyRune:
+			switch ev.Rune {
+			case 'q', 'Q':
+				return true, false
+			case 'k', 'K':
+				a.mainMenu.Move(-1)
+			case 'j', 'J':
+				a.mainMenu.Move(1)
+			case 't', 'T':
+				a.themeIdx = (a.themeIdx + 1) % len(theme.All)
+				a.persistConfig()
+				return false, true
+			case 'l', 'L':
+				a.liveEnabled = !a.liveEnabled
+				a.syncLiveTelemetry(true)
+				a.persistConfig()
+				return false, true
+			case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+				a.launchMode(int(ev.Rune - '1'))
+				return false, true
+			}
+		}
+		return false, false
+	}
+
+	// Inside a running mode
+	cur := a.allModes[a.activeIdx]
+	switch ev.Type {
+	case term.KeyEsc:
+		// Strict priority: close Inspector modal first; return to Main Menu only when no modal is open.
+		if im, ok := cur.(modes.Interactive); ok && im.InspectorOpen() {
+			im.CloseInspector()
+			return false, true
+		}
+		a.state = stateMenu
+		return false, true
+	case term.KeyTab:
+		if im, ok := cur.(modes.Interactive); ok {
+			im.CycleFocus()
+		}
+	case term.KeyUp:
+		if im, ok := cur.(modes.Interactive); ok {
+			im.MoveSelection(-1)
+		}
+	case term.KeyDown:
+		if im, ok := cur.(modes.Interactive); ok {
+			im.MoveSelection(1)
+		}
+	case term.KeyEnter:
+		if im, ok := cur.(modes.Interactive); ok {
+			im.ToggleInspector()
+			return false, true
+		}
+	case term.KeySpace:
+		a.paused = !a.paused
+	case term.KeyRune:
+		switch ev.Rune {
+		case 'k', 'K':
+			if im, ok := cur.(modes.Interactive); ok {
+				im.MoveSelection(-1)
+			}
+		case 'j', 'J':
+			if im, ok := cur.(modes.Interactive); ok {
+				im.MoveSelection(1)
+			}
+		case 't', 'T':
+			a.themeIdx = (a.themeIdx + 1) % len(theme.All)
+			a.persistConfig()
+			return false, true
+		case 'h', 'H':
+			a.footer = (a.footer + 1) % 3
+			a.persistConfig()
+			return false, true
+		case 'l', 'L':
+			a.liveEnabled = !a.liveEnabled
+			a.syncLiveTelemetry(true)
+			a.persistConfig()
+			return false, true
+		case 'n', 'N':
+			if cc, ok := cur.(modes.CycleController); ok {
+				cc.SkipNext()
+				return false, true
+			}
+		case '[':
+			if a.paceIdx > 0 {
+				a.paceIdx--
+				a.persistConfig()
+			}
+		case ']':
+			if a.paceIdx < len(paceLevels)-1 {
+				a.paceIdx++
+				a.persistConfig()
+			}
+		}
+	}
+	return false, false
 }
 
 func main() {
 	themeFlag := flag.String("theme", "obsidian", "initial color theme: obsidian, matrix, frost, amber")
+	liveFlag := flag.Bool("live", false, "blend real host /proc CPU/RAM/Load/Net telemetry")
+	footerFlag := flag.String("footer", config.FooterHints, "bottom bar mode: hints, tmux, hidden")
+	shiftMinsFlag := flag.Int("shift-mins", 10, "minutes per profile in Full-Shift mode (09)")
+	configFlag := flag.String("config", "", "optional path to config.json (defaults to phantom directory)")
 	flag.Parse()
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	cfg, cfgPath, _ := config.Load(*configFlag)
+	if explicitFlags["theme"] {
+		cfg.Theme = *themeFlag
+	}
+	if explicitFlags["live"] {
+		cfg.Live = *liveFlag
+	}
+	if explicitFlags["footer"] {
+		cfg.Footer = *footerFlag
+	}
+	if explicitFlags["shift-mins"] {
+		cfg.ShiftMinutes = *shiftMinsFlag
+	}
+	cfg.Normalize()
 
 	stdinFD := int(os.Stdin.Fd())
 	stdoutFD := int(os.Stdout.Fd())
@@ -47,14 +311,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	app := newAppController(cfg, cfgPath, rng)
+
 	cleanup := func() {
+		app.persistConfig()
 		term.ExitAltScreen(os.Stdout)
 		_ = rawState.Restore()
 	}
 	defer cleanup()
 	defer func() {
 		if r := recover(); r != nil {
-			cleanup()
+			term.ExitAltScreen(os.Stdout)
+			_ = rawState.Restore()
 			fmt.Fprintf(os.Stderr, "phantom: fatal error: %v\n", r)
 			os.Exit(1)
 		}
@@ -64,21 +333,6 @@ func main() {
 
 	w, h := term.Size(stdoutFD)
 	canvas := ui.NewCanvas(w, h)
-
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	allModes := modes.AllModes()
-	for _, m := range allModes {
-		m.Init(rng)
-	}
-	mainMenu := menu.New(allModes)
-
-	state := stateMenu
-	activeIdx := 0
-	themeIdx := theme.IndexByID(*themeFlag)
-	paceIdx := 1 // NORMAL
-	paused := false
-	stealthBar := false
-	modeStart := time.Now()
 
 	keys := term.StartInputReader(os.Stdin)
 
@@ -91,27 +345,13 @@ func main() {
 	ticker := time.NewTicker(frameInterval)
 	defer ticker.Stop()
 
-	launchMode := func(idx int) {
-		if idx < 0 || idx >= len(allModes) {
-			return
-		}
-		activeIdx = idx
-		mainMenu.Selected = idx
-		paused = false
-		modeStart = time.Now()
-		if cc, ok := allModes[idx].(modes.CycleController); ok {
-			cc.ResetCycle()
-		}
-		state = stateRunning
-		canvas.Invalidate()
-	}
-
 	renderFrame := func() {
-		th := theme.All[themeIdx]
-		if state == stateMenu {
-			mainMenu.Render(canvas, th)
+		th := theme.All[app.themeIdx]
+		snap := app.sampler.Snapshot()
+		if app.state == stateMenu {
+			app.mainMenu.Render(canvas, th, app.liveEnabled, snap)
 		} else {
-			renderRunning(canvas, allModes[activeIdx], th, paceLevels[paceIdx], paused, stealthBar, time.Since(modeStart))
+			renderRunning(canvas, app.allModes[app.activeIdx], th, paceLevels[app.paceIdx], app.paused, app.footer, app.liveEnabled, snap, time.Since(app.modeStart))
 		}
 		_ = canvas.DiffFlush(os.Stdout)
 	}
@@ -132,76 +372,22 @@ func main() {
 			if !ok {
 				return
 			}
-			if ev.Type == term.KeyCtrlC {
+			quit, inv := app.handleKey(ev)
+			if quit {
 				return
 			}
-
-			if state == stateMenu {
-				switch ev.Type {
-				case term.KeyEsc:
-					return
-				case term.KeyUp:
-					mainMenu.Move(-1)
-				case term.KeyDown:
-					mainMenu.Move(1)
-				case term.KeyEnter, term.KeySpace:
-					launchMode(mainMenu.Selected)
-				case term.KeyRune:
-					switch ev.Rune {
-					case 'q', 'Q':
-						return
-					case 'k', 'K':
-						mainMenu.Move(-1)
-					case 'j', 'J':
-						mainMenu.Move(1)
-					case 't', 'T':
-						themeIdx = (themeIdx + 1) % len(theme.All)
-						canvas.Invalidate()
-					case '1', '2', '3', '4', '5', '6', '7':
-						launchMode(int(ev.Rune - '1'))
-					}
-				}
-				renderFrame()
-			} else {
-				switch ev.Type {
-				case term.KeyEsc:
-					// Immediately return to Main Menu
-					state = stateMenu
-					canvas.Invalidate()
-				case term.KeySpace:
-					paused = !paused
-				case term.KeyRune:
-					switch ev.Rune {
-					case 't', 'T':
-						themeIdx = (themeIdx + 1) % len(theme.All)
-						canvas.Invalidate()
-					case 'h', 'H':
-						stealthBar = !stealthBar
-						canvas.Invalidate()
-					case 'n', 'N':
-						if cc, ok := allModes[activeIdx].(modes.CycleController); ok {
-							cc.SkipNext()
-							canvas.Invalidate()
-						}
-					case '[':
-						if paceIdx > 0 {
-							paceIdx--
-						}
-					case ']':
-						if paceIdx < len(paceLevels)-1 {
-							paceIdx++
-						}
-					}
-				}
-				renderFrame()
+			if inv {
+				canvas.Invalidate()
 			}
+			renderFrame()
 
 		case <-ticker.C:
 			dt := frameInterval.Seconds()
-			if state == stateMenu {
-				mainMenu.Update(dt)
-			} else if !paused {
-				allModes[activeIdx].Update(dt, paceLevels[paceIdx].Mult)
+			app.syncLiveTelemetry(false)
+			if app.state == stateMenu {
+				app.mainMenu.Update(dt)
+			} else if !app.paused {
+				app.allModes[app.activeIdx].Update(dt, paceLevels[app.paceIdx].Mult)
 			}
 			renderFrame()
 		}
@@ -214,7 +400,9 @@ func renderRunning(
 	th theme.Theme,
 	pace paceLevel,
 	paused bool,
-	stealthBar bool,
+	footer footerMode,
+	liveEnabled bool,
+	snap sysinfo.Snapshot,
 	uptime time.Duration,
 ) {
 	c.Clear(th.Bg)
@@ -230,21 +418,30 @@ func renderRunning(
 	if paused {
 		stateDot = "◌ PAUSED"
 		stateCol = th.Warn
+	} else if liveEnabled && snap.Available {
+		stateDot = "● LIVE·HOST"
+		stateCol = th.Accent
 	}
-	if c.W > 54 {
-		c.DrawText(36, 0, 10, stateDot, ui.Style{Fg: stateCol, Bg: th.SurfaceHi, Bold: true})
+	if c.W > 56 {
+		c.DrawText(35, 0, 13, stateDot, ui.Style{Fg: stateCol, Bg: th.SurfaceHi, Bold: true})
 	}
 
 	secs := int(uptime.Seconds())
 	upStr := fmt.Sprintf("%02d:%02d:%02d", secs/3600, (secs%3600)/60, secs%60)
-	rightInfo := fmt.Sprintf("PACE %s │ %s │ UP %s │ %s", pace.Label, th.Name, upStr, time.Now().Format("15:04:05"))
-	if c.W < 86 {
+
+	var rightInfo string
+	if liveEnabled && snap.Available && c.W >= 108 {
+		rightInfo = fmt.Sprintf("CPU %4.1f%% · MEM %4.1f/%4.1fG · LD %.2f │ %s │ UP %s │ %s",
+			snap.CPUPct, snap.MemUsedGiB, snap.MemTotGiB, snap.Load1, pace.Label, upStr, time.Now().Format("15:04:05"))
+	} else if c.W >= 86 {
+		rightInfo = fmt.Sprintf("PACE %s │ %s │ UP %s │ %s", pace.Label, th.Name, upStr, time.Now().Format("15:04:05"))
+	} else {
 		rightInfo = fmt.Sprintf("%s │ %s", upStr, time.Now().Format("15:04:05"))
 	}
 	c.DrawTextRight(c.W-1, 0, rightInfo, ui.Style{Fg: th.TextDim, Bg: th.SurfaceHi})
 
 	footH := 1
-	if stealthBar {
+	if footer == footerHidden {
 		footH = 0
 	}
 
@@ -256,14 +453,87 @@ func renderRunning(
 	}
 	mode.Render(c, modeArea, th)
 
-	if !stealthBar && c.H > 2 {
-		fy := c.H - 1
-		c.FillRect(ui.Rect{X: 0, Y: fy, W: c.W, H: 1}, ' ', ui.Style{Fg: th.Muted, Bg: th.Bg})
-		hint := "ESC main menu · T theme · SPACE pause · [ / ] pace · H hide bar"
-		if _, ok := mode.(modes.CycleController); ok {
-			hint = "ESC main menu · N next · T theme · SPACE pause · [ / ] pace · H hide bar"
-		}
-		c.DrawText(1, fy, c.W-2, hint, ui.Style{Fg: th.Muted, Bg: th.Bg})
-		c.DrawTextRight(c.W-1, fy, meta.Domain, ui.Style{Fg: th.Muted, Bg: th.Bg})
+	if c.H <= 2 || footer == footerHidden {
+		return
 	}
+
+	fy := c.H - 1
+	switch footer {
+	case footerHints:
+		c.FillRect(ui.Rect{X: 0, Y: fy, W: c.W, H: 1}, ' ', ui.Style{Fg: th.Muted, Bg: th.Bg})
+		hint := "ESC back · TAB pane · ↑/↓ row · ENTER inspect · L live · H bar · T theme · SPACE pause"
+		if _, ok := mode.(modes.CycleController); ok {
+			hint = "ESC back · N next · TAB/ENTER inspect · L live · H bar · T theme · SPACE pause"
+		}
+		c.DrawText(1, fy, c.W-16, ui.Truncate(hint, c.W-16), ui.Style{Fg: th.Muted, Bg: th.Bg})
+		c.DrawTextRight(c.W-1, fy, meta.Domain, ui.Style{Fg: th.Muted, Bg: th.Bg})
+
+	case footerTmux:
+		renderTmuxFooter(c, fy, mode, th, snap)
+	}
+}
+
+func renderTmuxFooter(c *ui.Canvas, fy int, mode modes.Mode, th theme.Theme, snap sysinfo.Snapshot) {
+	// Authentic understated tmux status line
+	bg := th.SurfaceHi
+	c.FillRect(ui.Rect{X: 0, Y: fy, W: c.W, H: 1}, ' ', ui.Style{Fg: th.TextDim, Bg: bg})
+
+	activeMeta := mode.Meta()
+	if cc, ok := mode.(modes.CycleController); ok {
+		if inner := cc.ActiveMode(); inner != nil {
+			activeMeta = inner.Meta()
+		}
+	}
+
+	windows := []struct {
+		idx string
+		win string
+	}{
+		{"01", "k9s"},
+		{"02", "ebpf"},
+		{"03", "llvm"},
+		{"04", "pwndbg"},
+		{"05", "aeron"},
+		{"06", "fsdp"},
+		{"07", "rocksdb"},
+	}
+
+	x := 0
+	session := " [prod] "
+	c.DrawText(x, fy, len(session), session, ui.Style{Fg: th.Bg, Bg: th.Accent, Bold: true})
+	x += len(session) + 1
+
+	for i, w := range windows {
+		isActive := activeMeta.Index == w.idx
+		suffix := " "
+		if isActive {
+			suffix = "*"
+		} else if i == 1 && activeMeta.Index == "01" {
+			suffix = "-"
+		} else if i == 0 && activeMeta.Index != "01" {
+			suffix = "-"
+		}
+		seg := fmt.Sprintf("%d:%s%s ", i, w.win, suffix)
+		if x+len(seg) >= c.W-26 {
+			break
+		}
+		st := ui.Style{Fg: th.TextDim, Bg: bg}
+		if isActive {
+			st = ui.Style{Fg: th.Accent, Bg: bg, Bold: true}
+		}
+		c.DrawText(x, fy, len(seg), seg, st)
+		x += len(seg)
+	}
+
+	host := snap.Hostname
+	if host == "" {
+		host = "prod-ap-01"
+	}
+	host = ui.Truncate(host, 18)
+	now := time.Now()
+	right := fmt.Sprintf("\"%s\" %s %s ", host, now.Format("15:04"), now.Format("02-Jan-06"))
+	if snap.Available && c.W >= 100 {
+		right = fmt.Sprintf("ld %.2f │ \"%s\" %s ", snap.Load1, host, now.Format("15:04"))
+	}
+	c.DrawTextRight(c.W-1, fy, right, ui.Style{Fg: th.TextDim, Bg: bg})
 }

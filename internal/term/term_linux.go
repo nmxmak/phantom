@@ -1,8 +1,8 @@
+//go:build linux
+
 package term
 
 import (
-	"fmt"
-	"io"
 	"syscall"
 	"unsafe"
 )
@@ -12,13 +12,6 @@ type RawState struct {
 	fd      int
 	termios syscall.Termios
 	active  bool
-}
-
-type winsize struct {
-	Row    uint16
-	Col    uint16
-	Xpixel uint16
-	Ypixel uint16
 }
 
 // EnableRaw puts the given file descriptor (typically stdin) into raw mode.
@@ -89,14 +82,4 @@ func Size(fd int) (int, int) {
 		return 120, 36
 	}
 	return int(ws.Col), int(ws.Row)
-}
-
-// EnterAltScreen switches to the alternate screen buffer and hides the cursor.
-func EnterAltScreen(w io.Writer) {
-	_, _ = fmt.Fprint(w, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
-}
-
-// ExitAltScreen resets attributes, shows the cursor, and leaves the alternate screen buffer.
-func ExitAltScreen(w io.Writer) {
-	_, _ = fmt.Fprint(w, "\x1b[0m\x1b[?25h\x1b[?1049l")
 }

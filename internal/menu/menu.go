@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"phantom/internal/modes"
+	"phantom/internal/sysinfo"
 	"phantom/internal/theme"
 	"phantom/internal/ui"
 )
@@ -50,7 +51,7 @@ func (m *Menu) Update(dt float64) {
 }
 
 // Render draws the full-screen Main Menu centered gracefully in the viewport.
-func (m *Menu) Render(c *ui.Canvas, th theme.Theme) {
+func (m *Menu) Render(c *ui.Canvas, th theme.Theme, liveEnabled bool, snap sysinfo.Snapshot) {
 	c.Clear(th.Bg)
 
 	deckW := c.W - 4
@@ -61,8 +62,8 @@ func (m *Menu) Render(c *ui.Canvas, th theme.Theme) {
 		deckW = c.W
 	}
 	deckH := c.H - 2
-	if deckH > 34 {
-		deckH = 34
+	if deckH > 36 {
+		deckH = 36
 	}
 	if deckH < 18 {
 		deckH = c.H
@@ -79,9 +80,17 @@ func (m *Menu) Render(c *ui.Canvas, th theme.Theme) {
 	// Top minimalist brand bar
 	topY := oy
 	c.DrawText(ox+1, topY, 12, "◆ PHANTOM", ui.Style{Fg: th.Accent, Bg: th.Bg, Bold: true})
-	c.DrawText(ox+12, topY, 38, "TERMINAL TELEMETRY WORKBENCH", ui.Style{Fg: th.TextDim, Bg: th.Bg})
+	c.DrawText(ox+12, topY, 38, "TERMINAL TELEMETRY WORKBENCH v3", ui.Style{Fg: th.TextDim, Bg: th.Bg})
 
-	metaRight := fmt.Sprintf("[%s]  %dx%d  %s", th.Name, c.W, c.H, time.Now().Format("15:04:05"))
+	liveTag := "SIM"
+	if liveEnabled {
+		if snap.Available {
+			liveTag = fmt.Sprintf("LIVE CPU %.0f%%", snap.CPUPct)
+		} else {
+			liveTag = "LIVE (N/A)"
+		}
+	}
+	metaRight := fmt.Sprintf("[%s]  %s  %dx%d  %s", th.Name, liveTag, c.W, c.H, time.Now().Format("15:04:05"))
 	c.DrawTextRight(ox+deckW-1, topY, metaRight, ui.Style{Fg: th.TextDim, Bg: th.Bg})
 
 	// Hairline accent rule
@@ -165,7 +174,7 @@ func (m *Menu) Render(c *ui.Canvas, th theme.Theme) {
 		}
 	}
 
-	// Right technical specification & environment manifest (zero gamey waveform)
+	// Right technical specification & environment manifest (zero large waveform)
 	if showRight && m.Selected >= 0 && m.Selected < len(m.Profiles) {
 		p := m.Profiles[m.Selected]
 		rightX := ox + leftW + 1
@@ -184,19 +193,24 @@ func (m *Menu) Render(c *ui.Canvas, th theme.Theme) {
 		c.DrawText(rIn.X+3, cy, rIn.W-4, ui.Truncate(p.Subtitle, rIn.W-4), ui.Style{Fg: th.TextDim, Bg: th.Surface})
 		cy += 2
 
-		// Compact Environment & Palette Manifest (replaces large waveform)
-		if cy+4 < rIn.Y+rIn.H {
+		// Compact Environment & Palette Manifest
+		if cy+5 < rIn.Y+rIn.H {
 			ui.DrawDivider(c, rIn.X+1, cy, rIn.W-2, th, th.Surface)
 			cy++
 			c.DrawText(rIn.X+1, cy, 12, "RUNTIME", ui.Style{Fg: th.Muted, Bg: th.Surface})
-			c.DrawText(rIn.X+13, cy, rIn.W-14, fmt.Sprintf("%s/%s · %d CORES · %s", runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), ui.Truncate(m.hostname, 20)), ui.Style{Fg: th.Text, Bg: th.Surface})
+			c.DrawText(rIn.X+13, cy, rIn.W-14, fmt.Sprintf("%s/%s · %d CORES · %s", runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), ui.Truncate(m.hostname, 18)), ui.Style{Fg: th.Text, Bg: th.Surface})
 			cy++
-			c.DrawText(rIn.X+1, cy, 12, "RENDERER", ui.Style{Fg: th.Muted, Bg: th.Surface})
-			c.DrawText(rIn.X+13, cy, rIn.W-14, "TRUECOLOR 24b · DIFF-SYNC 20Hz · RAW TTY", ui.Style{Fg: th.TextDim, Bg: th.Surface})
+			c.DrawText(rIn.X+1, cy, 12, "TELEMETRY", ui.Style{Fg: th.Muted, Bg: th.Surface})
+			if liveEnabled && snap.Available {
+				c.DrawText(rIn.X+13, cy, rIn.W-14, fmt.Sprintf("LIVE HOST · CPU %4.1f%% · MEM %4.1f/%4.1fG · LD %.2f", snap.CPUPct, snap.MemUsedGiB, snap.MemTotGiB, snap.Load1), ui.Style{Fg: th.Good, Bg: th.Surface})
+			} else if liveEnabled {
+				c.DrawText(rIn.X+13, cy, rIn.W-14, "LIVE HOST · FALLBACK (NON-LINUX /PROC)", ui.Style{Fg: th.Warn, Bg: th.Surface})
+			} else {
+				c.DrawText(rIn.X+13, cy, rIn.W-14, "SYNTHETIC · PRESS L TO BLEND LIVE HOST /PROC", ui.Style{Fg: th.TextDim, Bg: th.Surface})
+			}
 			cy++
 			c.DrawText(rIn.X+1, cy, 12, "PALETTE", ui.Style{Fg: th.Muted, Bg: th.Surface})
 			c.DrawText(rIn.X+13, cy, 18, th.Name, ui.Style{Fg: th.Accent, Bg: th.Surface, Bold: true})
-			// Crisp 5-block palette swatch preview
 			swatches := []theme.RGB{th.Accent, th.Accent2, th.Good, th.Warn, th.TextDim}
 			sx := rIn.X + rIn.W - len(swatches)*3 - 1
 			if sx > rIn.X+30 {
@@ -243,9 +257,9 @@ func (m *Menu) Render(c *ui.Canvas, th theme.Theme) {
 	// Minimalist bottom control strip
 	footY := bodyY + bodyH + 1
 	if footY < c.H {
-		leftHint := "↑/↓ SELECT   ENTER LAUNCH   1-7 DIRECT   T PALETTE"
-		rightHint := "IN MODE: ESC MENU · H STEALTH BAR · ESC/Q EXIT"
-		c.DrawText(ox+1, footY, deckW/2+4, leftHint, ui.Style{Fg: th.TextDim, Bg: th.Bg})
+		leftHint := "↑/↓ SELECT   ENTER LAUNCH   1-9 DIRECT   T THEME   L LIVE"
+		rightHint := "IN MODE: TAB/ENTER INSPECT · H TMUX/HIDE · ESC BACK"
+		c.DrawText(ox+1, footY, deckW/2+8, leftHint, ui.Style{Fg: th.TextDim, Bg: th.Bg})
 		if deckW > len(leftHint)+len(rightHint)+3 {
 			c.DrawTextRight(ox+deckW-1, footY, rightHint, ui.Style{Fg: th.Muted, Bg: th.Bg})
 		}

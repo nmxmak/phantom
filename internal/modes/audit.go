@@ -3,7 +3,9 @@ package modes
 import (
 	"fmt"
 	"math/rand"
+	"strings"
 
+	"phantom/internal/sysinfo"
 	"phantom/internal/theme"
 	"phantom/internal/ui"
 )
@@ -39,21 +41,27 @@ type auditLog struct {
 
 // AuditMode simulates binary disassembly, x86_64 register inspection, ELF64 entropy & libFuzzer auditing.
 type AuditMode struct {
-	rng        *rand.Rand
-	elapsed    float64
-	stepTimer  float64
-	logTimer   float64
-	asm        []asmLine
-	pcIdx      int
-	baseAddr   uint64
-	regs       []cpuReg
-	covPct     float64
-	execCurve  []float64
-	execPerSec float64
-	corpusSize int
-	edgesFound int
-	sections   []elfSection
-	logs       []auditLog
+	rng         *rand.Rand
+	elapsed     float64
+	stepTimer   float64
+	logTimer    float64
+	asm         []asmLine
+	pcIdx       int
+	baseAddr    uint64
+	regs        []cpuReg
+	covPct      float64
+	execCurve   []float64
+	execPerSec  float64
+	corpusSize  int
+	edgesFound  int
+	sections    []elfSection
+	logs        []auditLog
+	focusPane   int
+	selectedRow int
+	inspector   bool
+	incident    IncidentCycle
+	liveSnap    sysinfo.Snapshot
+	liveEnabled bool
 }
 
 func NewAuditMode() *AuditMode {
@@ -67,6 +75,7 @@ func (m *AuditMode) Meta() Meta {
 		Title:    "Binary & Memory Forensics",
 		Subtitle: "x86_64 disassembly, live CPU registers & ELF64 entropy",
 		Domain:   "SEC / FORENSICS",
+		TmuxWin:  "pwndbg",
 		Streams: []string{
 			"Live x86_64 control-flow disassembly with active instruction cursor",
 			"Real-time 64-bit CPU register monitor (RAX..R9, RIP, RSP, RFLAGS)",
@@ -94,6 +103,10 @@ func (m *AuditMode) Init(rng *rand.Rand) {
 	m.edgesFound = 18420
 	m.covPct = 82.4
 	m.pcIdx = 3
+	m.focusPane = 0
+	m.selectedRow = 0
+	m.inspector = false
+	m.incident.Init(rng)
 
 	m.asm = m.buildAsmBlock(m.baseAddr)
 	m.regs = []cpuReg{
@@ -130,6 +143,32 @@ func (m *AuditMode) Init(rng *rand.Rand) {
 	for i := 0; i < 10; i++ {
 		m.pushLog()
 	}
+}
+
+func (m *AuditMode) SetLiveTelemetry(snap sysinfo.Snapshot, enabled bool) {
+	m.liveSnap = snap
+	m.liveEnabled = enabled
+}
+
+func (m *AuditMode) CycleFocus() {
+	m.focusPane = (m.focusPane + 1) % 4
+}
+
+func (m *AuditMode) MoveSelection(delta int) {
+	m.selectedRow = wrapIndex(m.selectedRow, delta, len(m.sections))
+}
+
+func (m *AuditMode) ToggleInspector() bool {
+	m.inspector = !m.inspector
+	return m.inspector
+}
+
+func (m *AuditMode) InspectorOpen() bool {
+	return m.inspector
+}
+
+func (m *AuditMode) CloseInspector() {
+	m.inspector = false
 }
 
 func (m *AuditMode) buildAsmBlock(base uint64) []asmLine {
@@ -169,26 +208,30 @@ func (m *AuditMode) buildAsmBlock(base uint64) []asmLine {
 	return out
 }
 
+func (m *AuditMode) pushCustomLog(eng, res, det string) {
+	m.logs = append(m.logs, auditLog{
+		TS:     TimestampNow(),
+		Engine: eng,
+		Result: res,
+		Detail: det,
+	})
+	if len(m.logs) > 32 {
+		m.logs = m.logs[len(m.logs)-32:]
+	}
+}
+
 func (m *AuditMode) pushLog() {
 	rng := m.rng
 	entries := []struct{ eng, res, det string }{
 		{"SMT-Z3  ", "SAT-OK", fmt.Sprintf("path_guard pc=0x%x bounds_proved=true 1.4ms", m.baseAddr+uint64(rng.Intn(0x400)))},
 		{"ASAN    ", "CLEAN ", fmt.Sprintf("redzone check heap=0x%s shadow=0x00", RandHex(rng, 8))},
 		{"FUZZER  ", "NEWCOV", fmt.Sprintf("edge #%d corpus=%d ft=%d mut=cross_over", m.edgesFound, m.corpusSize, 24000+rng.Intn(8000))},
-		{"TAINT   ", "SAFE  ", fmt.Sprintf("sym_input[0..64] -> sink_verify sanitized=true")},
+		{"TAINT   ", "SAFE  ", "sym_input[0..64] -> sink_verify sanitized=true"},
 		{"CFI-CHK ", "VALID ", fmt.Sprintf("indirect_call target=0x%x ibt=enforced", m.baseAddr+uint64(rng.Intn(0x800)))},
 		{"ENTROPY ", "NORMAL", fmt.Sprintf("section=.text window=4KB H=%.2f bits/byte", 6.1+rng.Float64()*0.5)},
 	}
 	e := entries[rng.Intn(len(entries))]
-	m.logs = append(m.logs, auditLog{
-		TS:     TimestampNow(),
-		Engine: e.eng,
-		Result: e.res,
-		Detail: e.det,
-	})
-	if len(m.logs) > 32 {
-		m.logs = m.logs[len(m.logs)-32:]
-	}
+	m.pushCustomLog(e.eng, e.res, e.det)
 }
 
 func (m *AuditMode) Update(dt float64, pace float64) {
@@ -196,6 +239,18 @@ func (m *AuditMode) Update(dt float64, pace float64) {
 	m.elapsed += step
 	m.stepTimer += step
 	m.logTimer += step
+
+	phase, entered := m.incident.Step(dt, m.rng, len(m.sections))
+	if entered {
+		switch phase {
+		case IncidentDetect:
+			m.pushCustomLog("WATCHPT ", "CHECK ", fmt.Sprintf("deep branch pc=0x%x invoking Z3 bounded proof", m.asm[m.pcIdx].Addr))
+		case IncidentMitigate:
+			m.pushCustomLog("SMT-Z3  ", "SOLVE ", "checking 128 path constraints (BV64) · timeout=200ms")
+		case IncidentRecover:
+			m.pushCustomLog("SMT-Z3  ", "PROVED", "unsat(oob_write) · memory invariant verified (0 crashes)")
+		}
+	}
 
 	if m.stepTimer >= 0.22 {
 		m.stepTimer = 0
@@ -206,7 +261,6 @@ func (m *AuditMode) Update(dt float64, pace float64) {
 			m.asm = m.buildAsmBlock(m.baseAddr)
 		}
 
-		// Decay register change highlights & update active registers cleanly
 		for i := range m.regs {
 			if m.regs[i].Changed > 0 {
 				m.regs[i].Changed--
@@ -215,18 +269,17 @@ func (m *AuditMode) Update(dt float64, pace float64) {
 		m.regs[10].Value = m.asm[m.pcIdx].Addr // RIP
 		m.regs[10].Changed = 2
 
-		// Mutate 1-2 general-purpose registers consistent with stepping instructions
 		regPick := []int{0, 2, 4, 5, 7, 8, 11}[m.rng.Intn(7)]
 		switch regPick {
-		case 0: // RAX
+		case 0:
 			m.regs[0].Value = uint64(0x100 + m.rng.Intn(0x4000))
-		case 4: // RSI
+		case 4:
 			m.regs[4].Value = (m.regs[4].Value + 0x20) & 0xfff
-		case 5: // RDI
+		case 5:
 			m.regs[5].Value += 0x20
-		case 7: // RSP
+		case 7:
 			m.regs[7].Value = 0x00007ffd4019ca00 + uint64(m.rng.Intn(4)*0x10)
-		case 11: // RFLAGS
+		case 11:
 			flags := []uint64{0x202, 0x246, 0x206, 0x286, 0x212}
 			m.regs[11].Value = flags[m.rng.Intn(len(flags))]
 		default:
@@ -243,6 +296,9 @@ func (m *AuditMode) Update(dt float64, pace float64) {
 			m.corpusSize++
 		}
 		m.execPerSec = Clamp(m.execPerSec+(m.rng.Float64()-0.5)*2600, 24000, 68000)
+		if m.liveEnabled && m.liveSnap.Available {
+			m.execPerSec = Clamp(m.execPerSec*0.8+(26000+m.liveSnap.CPUPct*380)*0.2, 22000, 72000)
+		}
 		m.execCurve = PushSeries(m.execCurve, Clamp((m.execPerSec-20000)/500.0, 10, 96), 32)
 
 		for i := range m.sections {
@@ -268,7 +324,7 @@ func (m *AuditMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 
 	// 1. Upper-left: Disassembly Control Flow
 	ul := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y, W: leftW, H: topH},
-		"DISASSEMBLY // x86_64 CFG", fmt.Sprintf("RIP 0x%x", m.asm[m.pcIdx].Addr), th, true)
+		"DISASSEMBLY // x86_64 CFG", fmt.Sprintf("RIP 0x%x", m.asm[m.pcIdx].Addr), th, m.focusPane == 0)
 	if ul.H >= 3 && ul.W >= 30 {
 		start := 0
 		if m.pcIdx >= ul.H-2 {
@@ -301,11 +357,14 @@ func (m *AuditMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 		}
 	}
 
-	// 2. Upper-right: Live x86_64 CPU Registers & Compact Fuzzer Harness (replaces big chart!)
+	// 2. Upper-right: Live x86_64 CPU Registers & Compact Fuzzer Harness
+	urBadge := "ASAN: CLEAN"
+	if m.incident.Phase == IncidentDetect || m.incident.Phase == IncidentMitigate {
+		urBadge = "Z3: PROVING"
+	}
 	ur := ui.DrawBox(c, ui.Rect{X: area.X + leftW + 1, Y: area.Y, W: rightW, H: topH},
-		"REGISTERS & FUZZ HARNESS", "ASAN: CLEAN", th, false)
+		"REGISTERS & FUZZ HARNESS", urBadge, th, m.focusPane == 1)
 	if ur.H >= 7 && ur.W >= 24 {
-		// Two-column 64-bit registers when wide enough, otherwise single column
 		twoCol := ur.W >= 46
 		regRows := 6
 		if !twoCol {
@@ -336,7 +395,6 @@ func (m *AuditMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			}
 		}
 
-		// Compact libFuzzer telemetry footer inside upper-right panel
 		fy := ur.Y + ur.H - 4
 		if fy > ur.Y+2 {
 			ui.DrawDivider(c, ur.X+1, fy, ur.W-2, th, th.Surface)
@@ -362,9 +420,9 @@ func (m *AuditMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 		}
 	}
 
-	// 3. Lower-left: ELF64 Section Entropy Map
+	// 3. Lower-left: ELF64 Section Entropy Map (selectable)
 	ll := ui.DrawBox(c, ui.Rect{X: area.X, Y: area.Y + topH, W: leftW, H: botH},
-		"ELF64 MEMORY MAP & ENTROPY", "PIE / RELRO", th, false)
+		"ELF64 MEMORY MAP & ENTROPY", "PIE / RELRO", th, m.focusPane == 2)
 	if ll.H >= 3 && ll.W >= 24 {
 		c.DrawText(ll.X+1, ll.Y, ll.W-12, "SECTION    VADDR       PERM  ENTROPY", ui.Style{Fg: th.Muted, Bg: th.Surface})
 		c.DrawTextRight(ll.X+ll.W-1, ll.Y, "BITS/B", ui.Style{Fg: th.Muted, Bg: th.Surface})
@@ -374,24 +432,31 @@ func (m *AuditMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			if ry >= ll.Y+ll.H {
 				break
 			}
-			c.DrawText(ll.X+1, ry, 10, sec.Name, ui.Style{Fg: th.Text, Bg: th.Surface})
-			c.DrawText(ll.X+12, ry, 11, sec.VAddr, ui.Style{Fg: th.TextDim, Bg: th.Surface})
+			sel := i == m.selectedRow
+			rowBg := th.Surface
+			if sel {
+				rowBg = th.SurfaceHi
+				c.FillRect(ui.Rect{X: ll.X, Y: ry, W: ll.W, H: 1}, ' ', ui.Style{Fg: th.Text, Bg: rowBg})
+				c.SetCell(ll.X, ry, '▍', ui.Style{Fg: th.Accent, Bg: rowBg})
+			}
+			c.DrawText(ll.X+1, ry, 10, sec.Name, ui.Style{Fg: th.Text, Bg: rowBg, Bold: sel})
+			c.DrawText(ll.X+12, ry, 11, sec.VAddr, ui.Style{Fg: th.TextDim, Bg: rowBg})
 			pCol := th.TextDim
 			if sec.Flags == "R-X" {
 				pCol = th.Accent
 			}
-			c.DrawText(ll.X+24, ry, 4, sec.Flags, ui.Style{Fg: pCol, Bg: th.Surface})
+			c.DrawText(ll.X+24, ry, 4, sec.Flags, ui.Style{Fg: pCol, Bg: rowBg})
 			bw := ll.W - 39
 			if bw >= 6 {
-				ui.DrawBar(c, ll.X+30, ry, bw, sec.Entropy/8.0, th.AccentDim, th.Accent2, th.Grid, th.Surface)
+				ui.DrawBar(c, ll.X+30, ry, bw, sec.Entropy/8.0, th.AccentDim, th.Accent2, th.Grid, rowBg)
 			}
-			c.DrawTextRight(ll.X+ll.W-1, ry, fmt.Sprintf("%4.2f b/B", sec.Entropy), ui.Style{Fg: th.Text, Bg: th.Surface})
+			c.DrawTextRight(ll.X+ll.W-1, ry, fmt.Sprintf("%4.2f b/B", sec.Entropy), ui.Style{Fg: th.Text, Bg: rowBg})
 		}
 	}
 
 	// 4. Lower-right: SMT Symbolic Execution Feed
 	lr := ui.DrawBox(c, ui.Rect{X: area.X + leftW + 1, Y: area.Y + topH, W: rightW, H: botH},
-		"SYMBOLIC VERIFIER // SMT", "Z3 SOLVER", th, false)
+		"SYMBOLIC VERIFIER // SMT", "Z3 SOLVER", th, m.focusPane == 3)
 	if lr.H >= 2 && lr.W >= 20 {
 		start := len(m.logs) - lr.H
 		if start < 0 {
@@ -404,8 +469,35 @@ func (m *AuditMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 			}
 			c.DrawText(lr.X+1, ry, 8, lg.TS[0:8], ui.Style{Fg: th.Muted, Bg: th.Surface})
 			c.DrawText(lr.X+10, ry, 8, lg.Engine, ui.Style{Fg: th.Accent2, Bg: th.Surface})
-			c.DrawText(lr.X+19, ry, 7, lg.Result, ui.Style{Fg: th.Good, Bg: th.Surface, Bold: true})
+			resCol := th.Good
+			if lg.Result == "CHECK " || lg.Result == "SOLVE " {
+				resCol = th.Warn
+			}
+			c.DrawText(lr.X+19, ry, 7, lg.Result, ui.Style{Fg: resCol, Bg: th.Surface, Bold: true})
 			c.DrawText(lr.X+27, ry, lr.W-28, ui.Truncate(lg.Detail, lr.W-28), ui.Style{Fg: th.Text, Bg: th.Surface})
 		}
 	}
+
+	if m.inspector && len(m.sections) > 0 {
+		m.renderInspector(c, area, th)
+	}
+}
+
+func (m *AuditMode) renderInspector(c *ui.Canvas, area ui.Rect, th theme.Theme) {
+	sec := m.sections[m.selectedRow]
+	secName := strings.TrimSpace(sec.Name)
+	curAsm := m.asm[m.pcIdx]
+	lines := []ui.ModalLine{
+		{Key: "ELF64 SECTION & SYMBOL TABLE", Tone: ui.ToneSection},
+		{Key: "section", Value: fmt.Sprintf("%s · vaddr=%s · size=%d KB · flags=%s", secName, sec.VAddr, sec.SizeKB, sec.Flags), Tone: ui.ToneAccent},
+		{Key: "shannon_H", Value: fmt.Sprintf("%.3f bits/byte (normal range, unpacked)", sec.Entropy), Tone: ui.ToneGood},
+		{Key: "hardening", Value: "FULL RELRO · PIE · NX · CET/IBT · ShadowStack", Tone: ui.ToneAccent2},
+		{Key: "ACTIVE FRAME & SYMBOL", Tone: ui.ToneSection},
+		{Key: "symbol", Value: "core::crypto::simd_fold_avx2+0x2c (DWARF5: simd.rs:142)"},
+		{Key: "current_rip", Value: fmt.Sprintf("0x%012x  %-9s %s", curAsm.Addr, curAsm.Mnem, curAsm.Operand), Tone: ui.ToneAccent},
+		{Key: "stack_frame", Value: fmt.Sprintf("RBP=0x%012x  RSP=0x%012x  canary=INTACT", m.regs[6].Value, m.regs[7].Value), Tone: ui.ToneDim},
+		{Key: "smt_status", Value: fmt.Sprintf("coverage=%.1f%% · corpus=%d · crashes=0", m.covPct, m.corpusSize), Tone: ui.ToneGood},
+	}
+	ui.DrawModal(c, area, "INSPECTOR // ELF SYMBOL & FRAME", secName,
+		fmt.Sprintf("readelf -S / objdump -d · %s", sec.VAddr), lines, th)
 }

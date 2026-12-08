@@ -6,17 +6,19 @@ import (
 	"math/rand"
 	"time"
 
+	"phantom/internal/sysinfo"
 	"phantom/internal/theme"
 	"phantom/internal/ui"
 )
 
-// Meta describes a simulation mode for the main menu and status chrome.
+// Meta describes a simulation mode for the main menu, tmux bar, and status chrome.
 type Meta struct {
 	Index      string
 	Code       string
 	Title      string
 	Subtitle   string
 	Domain     string
+	TmuxWin    string
 	Streams    []string
 	LayoutHint []string
 }
@@ -29,18 +31,46 @@ type Mode interface {
 	Render(c *ui.Canvas, area ui.Rect, th theme.Theme)
 }
 
-// AllModes constructs fresh instances of all 7 operational profiles.
+// Interactive is implemented by modes that support Tab focus switching, row selection,
+// and an Enter-triggered Inspector overlay modal.
+type Interactive interface {
+	CycleFocus()
+	MoveSelection(delta int)
+	ToggleInspector() bool
+	InspectorOpen() bool
+	CloseInspector()
+}
+
+// LiveAware is implemented by modes that can blend real host OS metrics when --live / L is enabled.
+type LiveAware interface {
+	SetLiveTelemetry(snap sysinfo.Snapshot, enabled bool)
+}
+
+// AllModes constructs fresh instances of all 9 operational profiles with default intervals (45s / 10m).
 func AllModes() []Mode {
+	return AllModesWithIntervals(45.0, 600.0)
+}
+
+// AllModesWithIntervals constructs all 9 operational profiles with configurable rotation cadences.
+func AllModesWithIntervals(autopilotSec, shiftSec float64) []Mode {
+	if autopilotSec < 5 {
+		autopilotSec = 45.0
+	}
+	if shiftSec < 60 {
+		shiftSec = 600.0
+	}
 	base := []Mode{
 		NewClusterMode(),
 		NewNetflowMode(),
 		NewBuildMode(),
 		NewAuditMode(),
 		NewStreamMode(),
+		NewTrainingMode(),
+		NewStorageMode(),
 	}
-	auto := NewAutopilotMode(base)
+	auto := NewAutopilotModeWithInterval(base, autopilotSec)
 	seq := append(append([]Mode{}, base...), auto)
-	fullShift := NewFullShiftMode(seq)
+	fullShift := NewFullShiftModeWithInterval(seq, shiftSec)
 	return append(seq, fullShift)
 }
 
@@ -113,4 +143,11 @@ func FormatRate(mbps float64) string {
 		return fmt.Sprintf("%5.2f GB/s", mbps/1000.0)
 	}
 	return fmt.Sprintf("%5.1f MB/s", mbps)
+}
+
+func wrapIndex(cur, delta, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return ((cur+delta)%n + n) % n
 }
