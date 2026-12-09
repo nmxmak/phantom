@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 
 	"phantom/internal/sysinfo"
 	"phantom/internal/theme"
@@ -437,14 +438,16 @@ func (m *StorageMode) Render(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 
 func (m *StorageMode) renderInspector(c *ui.Canvas, area ui.Rect, th theme.Theme) {
 	lv := m.levels[m.selectedRow]
+	lvName := strings.TrimSpace(lv.Level)
+	lvState := strings.TrimSpace(lv.State)
 	stTone := ui.ToneGood
-	if lv.State == "STALL" || lv.State == "COMP " {
+	if lvState == "STALL" || lvState == "COMP" {
 		stTone = ui.ToneWarn
 	}
 	lines := []ui.ModalLine{
 		{Key: "LSM LEVEL & SSTABLE METADATA", Tone: ui.ToneSection},
-		{Key: "level / files", Value: fmt.Sprintf("%s · %d / %d SSTables (%.2f GiB total)", lv.Level, lv.Files, lv.MaxFiles, lv.SizeGB), Tone: ui.ToneAccent},
-		{Key: "compaction", Value: fmt.Sprintf("state=%s · write_amp=%.1fx · zstd_dict=v4", lv.State, lv.WriteAmp), Tone: stTone},
+		{Key: "level / files", Value: fmt.Sprintf("%s · %d / %d SSTables (%.2f GiB total)", lvName, lv.Files, lv.MaxFiles, lv.SizeGB), Tone: ui.ToneAccent},
+		{Key: "compaction", Value: fmt.Sprintf("state=%s · write_amp=%.1fx · zstd_dict=v4", lvState, lv.WriteAmp), Tone: stTone},
 		{Key: "key_range", Value: fmt.Sprintf("[acct:00000000 .. acct:%08x] · bloom_fp=0.81%%", int(math.Abs(float64(m.mvccHorizon&0xffffffff)))), Tone: ui.ToneAccent2},
 		{Key: "mvcc_horizon", Value: fmt.Sprintf("txid=%d · active_txns=%d · dead_tuples=0.12%%", m.mvccHorizon, m.activeTxns)},
 		{Key: "ACTIVE EXPLAIN (ANALYZE, BUFFERS)", Tone: ui.ToneSection},
@@ -453,6 +456,6 @@ func (m *StorageMode) renderInspector(c *ui.Canvas, area ui.Rect, th theme.Theme
 		{Key: "operator_1", Value: "   -> Merge Join (o.acct_id = a.id) buffers=hit:46", Tone: ui.ToneDim},
 		{Key: "operator_2", Value: "      -> LSM Seek on accounts_pk [L0..L2] bloom=HIT", Tone: ui.ToneDim},
 	}
-	ui.DrawModal(c, area, "INSPECTOR // QUERY PLAN & LSM", lv.Level,
+	ui.DrawModal(c, area, "INSPECTOR // QUERY PLAN & LSM", lvName,
 		fmt.Sprintf("Storage Engine Diagnostics · Buffer Hit %.2f%%", m.bufHitPct), lines, th)
 }

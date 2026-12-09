@@ -202,7 +202,7 @@ func (m *Menu) Render(c *ui.Canvas, th theme.Theme, liveEnabled bool, snap sysin
 			cy++
 			c.DrawText(rIn.X+1, cy, 12, "TELEMETRY", ui.Style{Fg: th.Muted, Bg: th.Surface})
 			if liveEnabled && snap.Available {
-				c.DrawText(rIn.X+13, cy, rIn.W-14, fmt.Sprintf("LIVE HOST · CPU %4.1f%% · MEM %4.1f/%4.1fG · LD %.2f", snap.CPUPct, snap.MemUsedGiB, snap.MemTotGiB, snap.Load1), ui.Style{Fg: th.Good, Bg: th.Surface})
+				c.DrawText(rIn.X+13, cy, rIn.W-14, fmt.Sprintf("LIVE · CPU %4.1f%% · MEM %4.1f/%4.1fG · LD %.2f", snap.CPUPct, snap.MemUsedGiB, snap.MemTotGiB, snap.Load1), ui.Style{Fg: th.Good, Bg: th.Surface})
 			} else if liveEnabled {
 				c.DrawText(rIn.X+13, cy, rIn.W-14, "LIVE HOST · FALLBACK (NON-LINUX /PROC)", ui.Style{Fg: th.Warn, Bg: th.Surface})
 			} else {
